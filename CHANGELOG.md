@@ -2,6 +2,24 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.13] — 2026-11-29
+
+### 新增：复现包带「当前卡片 DOM 摘要」（D-082，document 任务点取证前置）
+
+复测者要 document（文档/阅读）任务点支持。没有真机样本前**不猜完成判据**（`document` 仍 skip），
+先把「结构证据」做进复现包：document 节上跑一次 `--export-repro` 就够，不用另跑 `--probe`。
+
+- `probeAll()` 新增 `cardDom`：只采 tag / 层级深度 / class / iframe `module`（深度 ≤8、节点 ≤150，
+  跳过 script/style），**不含任何文本 / id / src / url**。
+- `gatherState()` 取节点最多的帧记入 `_lastCardDom`（run 级，**不参与判定**）；快照 payload 带 `cardDom`。
+- `repro.js` 新增 `sanitizeCardDom()` 白名单投影：class 只保留已知结构前缀，其余整条丢弃，
+  疑似 hash/id（16+ 位 hex）丢弃。
+- 新增测试 `engine/d082-document-dom.test.cjs`（29 项）；`docs/REPRO-BUNDLE.md` 补「三·补3」。
+
+### 其它
+
+- `docs/STATUS.md` 顶部加「历史快照」说明，不再逐版更新（内容保留，不删）。
+
 ## [0.3.12] — 2026-11-29
 
 ### 修复：整节已完成时被「卡片并集」拦住 → `card_detect_timeout` 必现硬停（D-081，P0）

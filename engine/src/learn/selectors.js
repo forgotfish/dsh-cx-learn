@@ -18,7 +18,7 @@
  * 解析元素（避免矩形过期）。iframe 递归遍历由 CDP frame 树 + 逐帧求值完成。
  * ==========================================================================*/
 const SELECTORS = {
-  version: 14,
+  version: 15,
   /* 目录节点候选（第二层结构特征）
      ★★★ 2026-10-30 实测：**同一个课程存在两套目录页**，两套都要能读：
        A) mooc2-ans/mycourse/studentcourse  → 新版 **.chapter_item**（85 个）
@@ -1412,6 +1412,38 @@ const PAGE_PROBE_SRC = `(function () {
           });
         }
       } catch (eV2) { /* ignore */ }
+      /* ★ D-082：当前卡片 DOM 摘要（只 tag / class / 层级，绝不含文本 / id / url）。
+         目的：document 类任务点没有真机样本，维护者需要「结构」才能定完成判据，
+         但不想让复测者另跑一次 --probe。这里只采结构，脱敏由 repro.js 的白名单投影负责。 */
+      var cardDom = null;
+      try {
+        var domNodes = [];
+        var DOM_MAX = 150;
+        var DOM_DEPTH = 8;
+        var domWalk = function (el, depth) {
+          if (!el || domNodes.length >= DOM_MAX || depth > DOM_DEPTH) return;
+          if (el.nodeType !== 1) return;
+          var tg = String(el.tagName || '').toLowerCase();
+          if (!tg || tg === 'script' || tg === 'style' || tg === 'noscript') return;
+          var arr = [];
+          try {
+            var cl = el.classList;
+            if (cl && cl.length) {
+              for (var ci = 0; ci < cl.length && arr.length < 6; ci++) arr.push(String(cl[ci]).slice(0, 32));
+            }
+          } catch (eCls) { /* ignore */ }
+          var md = '';
+          try { md = el.getAttribute ? String(el.getAttribute('module') || '').slice(0, 24) : ''; } catch (eMod) { /* ignore */ }
+          domNodes.push({ d: depth, tag: tg, cls: arr.join(' '), mod: md });
+          if (domNodes.length >= DOM_MAX) return;
+          var kids = el.children || [];
+          for (var ki = 0; ki < kids.length; ki++) domWalk(kids[ki], depth + 1);
+        };
+        var attachCount = 0;
+        try { attachCount = document.querySelectorAll(S.jobAttachSel).length; } catch (eAc) { attachCount = 0; }
+        if (document.body) domWalk(document.body, 0);
+        if (domNodes.length) cardDom = { attach: attachCount, nodes: domNodes };
+      } catch (eDom) { cardDom = null; }
       return {
         url: String(location.href).slice(0, 160),
         video: videoState(),
@@ -1423,7 +1455,8 @@ const PAGE_PROBE_SRC = `(function () {
         human: humanScan(),
         login: loginScan(),
         tasks: tasks,
-        videos: videos
+        videos: videos,
+        cardDom: cardDom
       };
     },
     videoState: videoState,

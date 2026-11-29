@@ -60,6 +60,8 @@ class LearnMachine {
        一节课可能有多个视频任务点、每个任务点一个独立播放器 iframe，
        只有这份清单才能把「未完成的任务点」映射到「该播哪个播放器」。 */
     this._lastVideos = [];
+    /* ★ D-082：当前卡片 DOM 摘要（run 级，仅诊断快照 / 复现包用，不参与判定）。 */
+    this._lastCardDom = null;
     /* ★ 2026-11-16（D-027）：直播回放状态。
        _livePlayer = { targetId, liveId } —— 复用同一个播放器标签页，杜绝越堆越多；
        _liveCtx = { key, userid, clazzid, courseid } —— liveinfo 需要的上下文，抓一次缓存。 */
@@ -134,6 +136,7 @@ class LearnMachine {
         tocItem: cur ? { title: cur.title, done: cur.done, unfinish: cur.unfinish, chapterId: cur.chapterId } : null,
         targetProbe: targetProbe,
         tasks: (this._lastInventory && this._lastInventory.tasks) || [],
+        cardDom: this._lastCardDom || null,
         counters: this.counters,
       };
       const jsonPath = path.join(dir, stamp + '-' + reason + '.json');
@@ -255,6 +258,19 @@ class LearnMachine {
          过去只赋 _lastVideos，从没赋 st.videos —— 而验证兜底 / 诊断快照都在读
          st.videos / st2.videos，于是永远读到 undefined（诊断里 videos 恒为 []）。 */
       st.videos = allVideos;
+    }
+    /* ★ D-082：当前卡片 DOM 摘要（只 tag/class/层级），取节点最多的那一帧
+       （通常是知识卡片 frame）。只用于诊断快照 / 复现包，**不参与任何判定**。 */
+    {
+      let bestCardDom = null;
+      for (const f of probes) {
+        const cd = f.probe && f.probe.cardDom;
+        if (cd && Array.isArray(cd.nodes) && cd.nodes.length) {
+          if (!bestCardDom || cd.nodes.length > bestCardDom.nodes.length) bestCardDom = cd;
+        }
+      }
+      st.cardDom = bestCardDom || null;
+      this._lastCardDom = st.cardDom;
     }
     for (const f of probes) {
       for (const d of f.probe.dialogs || []) {

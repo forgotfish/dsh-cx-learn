@@ -72,6 +72,61 @@ function titleKind(title, salter, keepTitles) {
 }
 
 /* ---------------------------------------------------------------------------
+ * 3b. 当前卡片 DOM 摘要（D-082）—— 白名单投影
+ *
+ * 探针只采「结构」（tag / 层级深度 / class / iframe module），本就不含文本、id、
+ * src、url；这里再加一层过滤，确保：
+ *   · class 只保留已知结构前缀，其余 token **整条丢弃**（不 hash、不原样进包）；
+ *   · tag / module 必须是安全形状；
+ *   · 节点数 ≤ 150，深度 ≤ 20。
+ * 目的：document 类任务点没有真机样本，维护者靠这份结构定完成判据。
+ * -------------------------------------------------------------------------*/
+const SAFE_CLASS_PREFIXES = [
+  'ans', 'vjs', 'video', 'audio', 'job', 'card', 'chapter', 'prev', 'insert',
+  'pdf', 'doc', 'marker', 'task', 'reader', 'screen', 'content', 'unit',
+  'container', 'wrap', 'clearfix', 'mask', 'pop', 'tip', 'hd', 'bd', 'ft',
+  'fl', 'fr', 'main', 'page', 'nav', 'list', 'item', 'row', 'col',
+];
+
+function safeClassToken(tok) {
+  const t = String(tok || '');
+  if (t.length < 1 || t.length > 32) return '';
+  if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(t)) return '';   /* 非 ASCII / 含分隔符 → 丢弃 */
+  if (/^[0-9a-fA-F]{16,}$/.test(t)) return '';           /* 疑似 hash / id → 丢弃 */
+  const low = t.toLowerCase();
+  for (const p of SAFE_CLASS_PREFIXES) {
+    if (low.indexOf(p) === 0) return low;
+  }
+  return '';
+}
+
+function sanitizeCardDom(cd) {
+  if (!cd || !Array.isArray(cd.nodes)) return null;
+  const nodes = [];
+  for (const n of cd.nodes.slice(0, 150)) {
+    if (!n) continue;
+    const tag = String(n.tag || '').toLowerCase();
+    if (!/^[a-z][a-z0-9-]{0,15}$/.test(tag)) continue;
+    const cls = [];
+    for (const tok of String(n.cls || '').split(/\s+/)) {
+      const s = safeClassToken(tok);
+      if (s) cls.push(s);
+      if (cls.length >= 6) break;
+    }
+    const rawMod = String(n.mod || '');
+    const mod = /^[A-Za-z]{0,24}$/.test(rawMod) ? rawMod.toLowerCase() : '';
+    nodes.push({
+      d: Math.max(0, Math.min(20, Number(n.d) || 0)),
+      tag,
+      cls: cls.join(' '),
+      mod,
+    });
+  }
+  if (!nodes.length) return null;
+  return { attach: Math.max(0, Number(cd.attach) || 0), nodes };
+}
+
+/* ---------------------------------------------------------------------------
  * 4. sanitize：从「诊断快照 / learn.json」构造复现包
  *
  * 输入形状（都来自本插件自己的落盘文件）：
@@ -168,6 +223,9 @@ function sanitizeRepro(input, opts) {
     }
   }
 
+  /* --- 4b-2. 当前卡片 DOM 摘要（D-082）—— 只 tag/class/层级 --- */
+  const cardDom = sanitizeCardDom(snap && snap.cardDom);
+
   /* --- 4c. 环境：只留版本与家族，不含路径/主机名/用户名 --- */
   const env = src.env || {};
   const environment = {
@@ -191,6 +249,7 @@ function sanitizeRepro(input, opts) {
     tasks,
     videos,
     toc,
+    cardDom,
     /* 关键形态标记：末卡无任务点 —— 复现 1.5 死循环必须靠它 */
     signals: {
       currentCardHasNoTasks: lastCardGone,
@@ -288,6 +347,7 @@ module.exports = {
   GENERIC_TITLES,
   makeSalter,
   titleKind,
+  sanitizeCardDom,
   sanitizeRepro,
   buildReplayFixture,
   packToken,
