@@ -18,6 +18,7 @@
  *   node scripts/run-all-tests.cjs --quiet    # 只打印每项结果与汇总
  * ==========================================================================*/
 'use strict';
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -52,7 +53,16 @@ const t0 = Date.now();
 for (const f of files) {
   const rel = path.relative(ROOT, f).split(path.sep).join('/');
   if (!QUIET) console.log('\n=========== ' + rel + ' ===========');
-  const r = spawnSync(process.execPath, [f], { cwd: ROOT, stdio: 'inherit' });
+  /* ★ 统一给每个测试子进程注入隔离状态目录（D-081）：
+   否则任何会拍诊断快照的测试都会写进**生产** engine/.state/diagnostics。
+   逐测试设 CX_STATE_DIR 的做法漏过两个（d074 / d076），改成运行器统一注入。 */
+const TEST_STATE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-suite-'));
+const r = spawnSync(process.execPath, [f], {
+  cwd: ROOT, stdio: 'inherit',
+  env: Object.assign({}, process.env, {
+    CX_STATE_DIR: path.join(TEST_STATE_ROOT, path.basename(f, '.test.cjs')),
+  }),
+});
   if (r.error) {
     console.error('✗ ' + rel + ' 启动失败: ' + r.error.message);
     failed.push(rel);

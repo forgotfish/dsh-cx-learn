@@ -585,6 +585,23 @@ class LearnMachine {
        安全性：_videoTaskDone 只看 video/audio 任务点，绝不看章节测验，
        也绝不点任何选项。整节完成（含测验）走 _currentSectionDone 那条。 */
     if (!this._quizTabOpened) {
+      /* ★ D-081（复测 v0.3.11，必现硬停）：**整节已被平台判完成时，不做逐卡采集、
+         也不许并集否决**。现场：课程做到 44/66 后起跑走 jump，落在已完成的 1.1；
+         第一拍仍在 1.1 上跑逐卡采集，而「教学课件」是 document 卡（读不到任务点）
+         → _cardScan 永远缺这张卡 → 并集 fail-closed 永久 false → 等 15s → 硬停。
+         「整节已完成」是比「还有卡没扫」更硬的事实，它优先。 */
+      if (this._currentSectionDone(st)) {
+        logger.info('ADVANCE', '本节在目录里已标记完成，直接切下一节（跳过逐卡采集与并集判定）', {
+          title: this._currentTitle,
+          cards: this._cardScan ? this._cardScan.size : 0,
+          note: 'D-081：避免 document 卡永远扫不到导致并集 fail-closed 空等到超时',
+        });
+        this._countSectionOutcome();
+        this.failures = 0;
+        this._resetSectionWait();
+        return this.advanceSection(st);
+      }
+
       /* ★ D-064：先确保本节所有知识卡片都被扫描过（必要时切卡）。
          切了卡 → 本拍直接返回 progress（新卡片的任务点/播放器要等下一拍重新 gatherState）。 */
       try {
@@ -2495,6 +2512,15 @@ class LearnMachine {
       } else {
         const waited = Date.now() - col.startedAt;
         if (waited > timeoutMs) {
+          if (this._currentSectionDone(st)) {
+            logger.warn('ADVANCE', '卡片清单读取超时，但整节已完成 → 软跳过并切下一节（不判失败）', {
+              title: col.title, waitedMs: waited, timeoutMs,
+            });
+            col.state = 'timeout';
+            this._countSectionOutcome();
+            this.failures = 0;
+            return this.advanceSection(st);
+          }
           col.state = 'timeout';
           logger.error('ADVANCE', '卡片清单迟迟读不到（超时），停止本轮', {
             title: col.title, waitedMs: waited, timeoutMs,
@@ -2522,7 +2548,34 @@ class LearnMachine {
       if (done) { this._cardAwait = null; }
       else {
         const waited = Date.now() - this._cardAwait.since;
+        /* ★ D-081（复测建议 3）：这张卡**没有任何目标类任务点**（document/课件类）→
+           给它一个「已知不支持」的出口，不许让并集永久 fail-closed。
+           用够长的等待窗口兜底，避免「还没渲染」被误判成「不支持」。 */
+        const noTargetMs = Number(this.cfg && this.cfg.safety && this.cfg.safety.cardNoTargetSettleMs) > 0
+          ? Number(this.cfg.safety.cardNoTargetSettleMs) : 4000;
+        if (waited > noTargetMs && this._currentCardHasNoTargetVideo(st)) {
+          const nk = String(this._cardAwait.cardid);
+          if (!this._cardScan.has(nk)) {
+            this._cardScan.set(nk, { media: 0, finished: 0, noTarget: true });
+          }
+          logger.warn('ADVANCE', '这张卡片没有目标类任务点（document/课件类，已知不支持），记为已处理并放行', {
+            title: col.title, cardid: nk.slice(0, 16), waitedMs: waited,
+            note: 'D-081：不再让它把并集永久判成 false',
+          });
+          this._cardAwait = null;
+          return null;
+        }
         if (waited > timeoutMs) {
+          /* ★ D-081（复测建议 4）：整节已完成时，不该因为「等卡」把整轮判失败 */
+          if (this._currentSectionDone(st)) {
+            logger.warn('ADVANCE', '切卡等待超时，但整节已完成 → 软跳过并切下一节（不判失败）', {
+              title: col.title, cardid: String(this._cardAwait.cardid).slice(0, 16), waitedMs: waited, timeoutMs,
+            });
+            this._cardAwait = null;
+            this._countSectionOutcome();
+            this.failures = 0;
+            return this.advanceSection(st);
+          }
           logger.error('ADVANCE', '切卡后任务点迟迟未就绪（超时），停止本轮', {
             title: col.title, cardid: String(this._cardAwait.cardid).slice(0, 16), waitedMs: waited, timeoutMs,
           });
@@ -2671,6 +2724,9 @@ class LearnMachine {
     for (const c of (col.cards || [])) {
       const r = rec.get(String(c.cardid));
       if (!r) return false;                       /* 有卡未采集 → 不许切节（fail-closed） */
+      /* ★ D-081：0 个目标类任务点的卡（document/课件类）已明确「已知不支持」→
+         不参与阻塞，否则并集永久 false、本节永远结不了论。 */
+      if (r.noTarget) continue;
       /* ★ D-073（复测报告 B8）：采集失败的卡**不得**参与「并集通过」。
            原实现 continue 跳过 → 并集可以虚 true → 既漏刷又虚增计数。
            现在：有失败卡 → 本节不许判完成（上层据此停机报 card_collect_failed）。 */

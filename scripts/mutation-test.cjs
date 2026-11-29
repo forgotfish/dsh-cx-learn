@@ -12,6 +12,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -219,6 +220,15 @@ const MUTATIONS = [
        等价保护改由 **lessons-check L5** 静态强制（_sectionStuckSince 必须在复位块内），
        以及 d079 V1 的「计时器归零」确定性断言 + d080 W1 覆盖。 */
 
+  /* ---------------- D-081（jump + document 卡） ---------------- */
+  {
+    id: 'M30', scope: 'd081',
+    file: 'engine/src/learn/machine.js',
+    old: "      if (this._currentSectionDone(st)) {\n        logger.info('ADVANCE', '本节在目录里已标记完成，直接切下一节（跳过逐卡采集与并集判定）', {",
+    new: "      if (false) {   /* mutation: 整节已完成也照样走逐卡采集+并集 */\n        logger.info('ADVANCE', '本节在目录里已标记完成，直接切下一节（跳过逐卡采集与并集判定）', {",
+    test: 'engine/d081-jump-and-doc.test.cjs',
+    why: '整节已完成仍走逐卡采集 → X1「不得 card_detect_timeout」应红（复测真机必现硬停）',
+  },
   /* ---------------- D-080（视频级状态隔离） ---------------- */
   {
     id: 'M29', scope: 'd080',
@@ -266,7 +276,12 @@ const MUTATIONS = [
 const list = MUTATIONS.filter((m) => scopeArg === 'all' || m.scope === scopeArg);
 
 function runTest(rel) {
-  const r = spawnSync(node, [path.join(ROOT, rel)], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
+  /* ★ 同 run-all-tests：变异跑测试也必须隔离状态目录 */
+const MUT_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-mut-'));
+const r = spawnSync(node, [path.join(ROOT, rel)], {
+  cwd: ROOT, encoding: 'utf8', stdio: 'pipe',
+  env: Object.assign({}, process.env, { CX_STATE_DIR: path.join(MUT_STATE, 'm') }),
+});
   return { status: r.status, out: (r.stdout || '') + (r.stderr || '') };
 }
 

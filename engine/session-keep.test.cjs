@@ -23,7 +23,13 @@
  * ==========================================================================*/
 'use strict';
 
+/* ★ 测试隔离：必须在 require 任何引擎模块之前把状态目录指到临时目录，
+   否则诊断快照会写进**生产** engine/.state/diagnostics（实测每次跑写 2 个）。 */
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const TEST_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-sessionkeep-'));
+process.env.CX_STATE_DIR = TEST_STATE;
 const { createMockAdapter } = require('./src/selftest.js');
 
 const fails = [];

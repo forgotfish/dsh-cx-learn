@@ -259,6 +259,9 @@ async function run(overrides, options) {
           totalItems: items0.length,
         });
       } else if (start0.mode === 'jump') {
+        /* ★ D-081（复测建议 2）：jump 必须**真的导航**。
+           原实现只设 _lastCurIdx、不点目录 → 页面留在已完成那节、索引却指向目标
+           → 「意图 ≠ 事实」，第一拍拿当前页做判断，被并集 fail-closed 拦住后硬停。 */
         machine._lastCurIdx = start0.idx - 1;
         const t0 = items0[start0.idx];
         logger.info('PRECHECK', '当前节已完成，定位到第一个未完成的节', {
@@ -267,6 +270,18 @@ async function run(overrides, options) {
           totalItems: items0.length,
           doneCount: items0.filter((x) => x.done).length,
         });
+        try {
+          const jump = await machine.advanceSection(st0);
+          logger.info('PRECHECK', '起跑跳节结果（D-081：jump 现在真的导航）', {
+            target: String((t0 && t0.title) || '').slice(0, 60),
+            outcome: jump && jump.outcome ? jump.outcome : null,
+            stopReason: machine.stopReason || null,
+          });
+        } catch (e) {
+          logger.warn('PRECHECK', '起跑跳节失败（交回主循环按页面事实判断）', {
+            err: String((e && e.message) || e).slice(0, 160),
+          });
+        }
       } else if (items0.length) {
         machine._lastCurIdx = start0.idx;
         logger.info('PRECHECK', '目录内所有节都已完成', { totalItems: items0.length });
