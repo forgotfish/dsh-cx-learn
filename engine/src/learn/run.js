@@ -433,6 +433,8 @@ async function run(overrides, options) {
     result.sectionsSkipped = machine.counters.sectionsSkipped;
     result.quizzesAnswered = machine.counters.quizzesAnswered;
     result.dialogsDismissed = machine.counters.dialogsDismissed;
+    /* ★ D-083：独立测验小节「本来能答但红线挡了」的计数，单独上报，别混进 skipped 里看不出来。 */
+    result.skippedQuizUnsupported = machine.counters.skippedQuizUnsupported || 0;
   }
   result.elapsedMs = Date.now() - started;
   result.logs = logger.tail(40);
@@ -440,6 +442,7 @@ async function run(overrides, options) {
     ok: result.ok, stopReason: result.stopReason,
     sectionsCompleted: result.sectionsCompleted, sectionsSkipped: result.sectionsSkipped,
     quizzesAnswered: result.quizzesAnswered, dialogsDismissed: result.dialogsDismissed,
+    skippedQuizUnsupported: result.skippedQuizUnsupported || 0,
     elapsedMs: result.elapsedMs
   });
   return result;

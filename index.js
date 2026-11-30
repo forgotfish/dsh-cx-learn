@@ -1045,6 +1045,8 @@ export function buildSpawnEnv(args = []) {
 
 function spawnEngine(args) {
   ensureDir()
+  /* ★ D-083：先补清上一次没删掉的临时 profile，避免「带着过期 cookie 启动」。 */
+  try { purgePendingOnStart() } catch { /* 补清失败不阻塞启动 */ }
   clearProfileLock()
   const env = buildSpawnEnv(args)
 
@@ -1196,23 +1198,77 @@ export function isWatchRun(args) {
  *   于是 6 次重试之间**完全没有间隔**，浏览器还没释放文件就删，
  *   6 次连续失败后报「purge failed」。本机一直是这个状态。
  *   改成同步阻塞等待，跨平台都有效。
+ *
+ * ★ D-083（复测 4.2）：**真正的危害不是「删不掉」，是「下一次带着过期 cookie 起来」**。
+ *   原来 6×500ms=3s 就放弃，而内核退出后还要几百毫秒到几秒才释放文件锁（实测每轮都撞
+ *   `EPERM, Permission denied`）。现在：
+ *     1. 退避加长到 ~20s（200/400/800/1600/3200/5000×3），覆盖内核收尾；
+ *     2. 仍然失败 → 落一个 `purge-pending.json` 标记；
+ *     3. **下一次 spawnEngine 开头**先按标记补清一次（见 purgePendingOnStart）。
+ *   这样「本次没删掉」不再变成「下次用旧 cookie 跑」。
  */
 function purgeEphemeralProfile() {
   const dir = join(tmpdir(), 'cx-learn-ephemeral', 'session')
+  const marker = purgeMarkerFile()
   // 登录结果文件也一起清，避免旧的 verified 残留误导 /login-state
   try { unlinkSync(join(STATE, '.login', 'result.json')) } catch { /* ignore */ }
-  for (let i = 0; i < 6; i++) {
+  const delays = [200, 400, 800, 1600, 3200, 5000, 5000, 5000]
+  let lastErr = ''
+  for (let i = 0; i <= delays.length; i++) {
     try {
       rmSync(dir, { recursive: true, force: true })
       nowLog('login state purged: ' + dir)
+      try { unlinkSync(marker) } catch { /* 没有标记是正常情况 */ }
       return true
     } catch (e) {
+      lastErr = String((e && (e.code || e.message)) || e)
       // 浏览器刚退出时可能还占着文件，稍等重试（同步阻塞，跨平台可用）
-      sleepSync(500)
+      if (i < delays.length) sleepSync(delays[i])
     }
   }
-  nowLog('purge login state failed: ' + dir)
+  nowLog('purge login state failed: ' + dir + ' (' + lastErr + ') → 已记标记，下次启动前重试')
+  try {
+    writeFileSync(marker, JSON.stringify({ dir, at: new Date().toISOString(), lastErr }, null, 1), 'utf8')
+  } catch { /* 标记写不进不是致命问题 */ }
   return false
+}
+
+/** purge 失败标记文件（下次启动前补清的入口） */
+function purgeMarkerFile() {
+  return join(STATE, 'purge-pending.json')
+}
+
+/**
+ * ★ D-083：启动前补清上一次没删掉的临时 profile。
+ *
+ * 为什么放在 spawnEngine 开头而不是 stop() 里：
+ *   上次 purge 失败时浏览器可能刚刚还在退出；隔了几秒到几小时再到下一次启动，
+ *   文件锁必然已经释放，这一次的 rm 成功率远高于当场硬删。
+ * 只在**没有内核实例**时清（有内核在跑就说明 profile 正在被使用）。
+ * @returns {{ok:boolean, hadMarker:boolean, purged:boolean, reason:string}}
+ */
+function purgePendingOnStart() {
+  const marker = purgeMarkerFile()
+  if (!existsSync(marker)) return { ok: true, hadMarker: false, purged: false, reason: '' }
+  let info = null
+  try { info = JSON.parse(readFileSync(marker, 'utf8')) } catch { info = null }
+  let browserAlive = false
+  try { browserAlive = !!(reconcileBrowser(readBrowserState()) || {}).alive } catch { browserAlive = false }
+  if (browserAlive) {
+    // 内核还在跑：profile 正在被使用，不能硬删。保留标记，下次再说。
+    nowLog('purge-pending: 内核仍在运行，跳过补清')
+    return { ok: true, hadMarker: true, purged: false, reason: 'browser-alive' }
+  }
+  const dir = join(tmpdir(), 'cx-learn-ephemeral', 'session')
+  try {
+    rmSync(dir, { recursive: true, force: true })
+    try { unlinkSync(marker) } catch { /* ignore */ }
+    nowLog('purge-pending: 补清成功（上次在 ' + String((info && info.at) || '?') + ' 留下）: ' + dir)
+    return { ok: true, hadMarker: true, purged: true, reason: '' }
+  } catch (e) {
+    nowLog('purge-pending: 补清仍失败（' + String((e && (e.code || e.message)) || e) + '），保留标记')
+    return { ok: false, hadMarker: true, purged: false, reason: String((e && e.code) || 'rm-failed') }
+  }
 }
 
 /** 同步阻塞等待。用 Atomics.wait 而不是 `sleep` 命令：Windows 上没有 sleep。 */
@@ -1845,6 +1901,8 @@ function mergeLearnIntoState() {
     if (learn.stopReason) next.stopReason = learn.stopReason
     if (learn.section !== undefined) next.section = learn.section
     if (learn.counters) next.counters = learn.counters
+    /* ★ D-083：停机位置（第几项 / 共几项 / 还剩几项 / 跑了多久），供续跑与界面提示 */
+    if (learn.resume) next.resume = learn.resume
     if (learn.updatedAt) next.learnUpdatedAt = learn.updatedAt
     writeJson(STATE_FILE, next)
   } catch { /* ignore */ }

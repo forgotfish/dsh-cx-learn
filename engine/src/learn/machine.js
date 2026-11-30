@@ -29,7 +29,8 @@ class LearnMachine {
   constructor(adapter, cfg) {
     this.adapter = adapter;
     this.cfg = cfg;
-    this.counters = { sectionsCompleted: 0, sectionsSkipped: 0, quizzesAnswered: 0, quizzesSaved: 0, dialogsDismissed: 0 };
+    this._startedAt = Date.now();          /* D-083：resume.elapsedMs 用 */
+    this.counters = { sectionsCompleted: 0, sectionsSkipped: 0, quizzesAnswered: 0, quizzesSaved: 0, dialogsDismissed: 0, skippedQuizUnsupported: 0 };
     this.failures = 0;
     this.stopReason = null;
     this.stoppedNormally = false;
@@ -62,6 +63,8 @@ class LearnMachine {
     this._lastVideos = [];
     /* ★ D-082：当前卡片 DOM 摘要（run 级，仅诊断快照 / 复现包用，不参与判定）。 */
     this._lastCardDom = null;
+    /* ★ D-083：document/课件卡结构快照，每节最多一张。 */
+    this._docSnapDone = false;
     /* ★ 2026-11-16（D-027）：直播回放状态。
        _livePlayer = { targetId, liveId } —— 复用同一个播放器标签页，杜绝越堆越多；
        _liveCtx = { key, userid, clazzid, courseid } —— liveinfo 需要的上下文，抓一次缓存。 */
@@ -155,11 +158,41 @@ class LearnMachine {
     }
   }
 
+  /**
+   * ★ D-083（复测 4.2）：停机时把「停在哪 / 第几项 / 共几项 / 还剩几项 / 跑了多久」写进
+   * learn.json（→ 宿主 state.json 的 resume 段）。
+   *
+   * 动机：长跑被平台会话上限打断后，要回答「下次从哪继续」必须翻 4 小时日志。
+   * 这些数字在内存里本来就有，只是从没落盘 —— 属于「有数据但不可见」。
+   */
+  _resumeInfo() {
+    try {
+      const st = this._lastState || {};
+      const toc = st.toc || {};
+      const items = Array.isArray(toc.items) ? toc.items : [];
+      let idx = -1;
+      if (this._lastCurIdx != null && this._lastCurIdx >= 0 && this._lastCurIdx < items.length) idx = this._lastCurIdx;
+      else idx = items.findIndex((x) => x && x.current);
+      const done = items.filter((x) => x && x.done).length;
+      return {
+        section: this._currentTitle,
+        index: idx >= 0 ? idx + 1 : 0,      /* 1-based，便于人读 */
+        total: items.length,
+        done,
+        remaining: Math.max(0, items.length - done),
+        elapsedMs: this._startedAt ? (Date.now() - this._startedAt) : 0,
+        completed: this.counters.sectionsCompleted,
+        skipped: this.counters.sectionsSkipped,
+      };
+    } catch (_) { return null; }
+  }
+
   stop(reason) {
     if (this.stopReason) return;
     this.stopReason = reason;
     this.stoppedNormally = NORMAL_STOP.indexOf(reason) >= 0;
-    logger.info('LOOP', '达到停止条件', { reason, counters: this.counters });
+    const resume = this._resumeInfo();
+    logger.info('LOOP', '达到停止条件', { reason, counters: this.counters, resume });
     /* ★ 分层：把停止事实写进中间文件，插件/另一层不必解析日志 */
     try {
       if (BUS && BUS.reportLearn) {
@@ -168,6 +201,7 @@ class LearnMachine {
           stopReason: reason,
           section: this._currentTitle,
           counters: this.counters,
+          resume,
         });
       }
       busEmit('learn', 'stop', { reason, section: this._currentTitle });
@@ -181,6 +215,14 @@ class LearnMachine {
     logger.error('FATAL', code === 'HUMAN_VERIFICATION' ? msg : 'FATAL: ' + code + ' — ' + msg, meta);
     if (code === 'HUMAN_VERIFICATION') logger.error('FATAL', '按安全策略立即停止，不做任何绕过尝试');
     if (code === 'UNRECOGNIZED_PAGE') logger.error('FATAL', '诊断信息: ' + JSON.stringify(this.lastDiagnostics()).slice(0, 1200));
+    const resume = this._resumeInfo();
+    if (code === 'LOGIN_REQUIRED' && resume) {
+      logger.error('FATAL', '会话被平台判失效 —— 下次登录后从该节继续即可（进度在服务端，不会丢）', {
+        section: resume.section, index: resume.index, total: resume.total,
+        done: resume.done, remaining: resume.remaining,
+        elapsedMin: Math.round((resume.elapsedMs || 0) / 60000),
+      });
+    }
     try {
       if (BUS && BUS.reportLearn) {
         BUS.reportLearn({
@@ -189,6 +231,7 @@ class LearnMachine {
           message: String(msg || '').slice(0, 300),
           section: this._currentTitle,
           counters: this.counters,
+          resume,
         });
       }
       busEmit('learn', 'fatal', { code, section: this._currentTitle });
@@ -862,6 +905,7 @@ class LearnMachine {
           return { progress: false, outcome: 'WAIT_VIDEO_CONFIRM' };
         }
         // 本章若有「章节测验」标签，先切过去把题答完，再进入下一节
+        this._noteQuizDecision(st);
         const quizDone = await this.maybeHandleChapterQuiz(st);
         if (quizDone === 'handled') return { progress: true, outcome: 'CHAPTER_QUIZ_HANDLED' };
         if (quizDone === 'pending') return { progress: true, outcome: 'CHAPTER_QUIZ_PENDING' };
@@ -1031,9 +1075,14 @@ class LearnMachine {
          不用改这里的主循环。
          见 engine/src/learn/taskpoints.js 顶部「怎么升级」。 */
       const kind = this._currentTaskKind(st);
+      const quizMode = this._chapterQuizMode();
+      const aiEnabled = !!(process.env.CX_LLM_ASK_URL || process.env.CX_LLM_MODEL);
       const decision = await decideTaskPoint(kind, {
         section: this._currentTitle,
         task: this._currentTask(st),
+        /* ★ D-083：把开关状态传进去，reason 里才能说清「是被红线挡的，还是开关本来就没开」 */
+        quizMode,
+        aiEnabled,
       });
       logger.warn('ADVANCE', 'WARN 当前任务点无视频（' + kind + '），按注册表决策处理', {
         section: this._currentTitle,
@@ -1042,6 +1091,23 @@ class LearnMachine {
         reason: decision.reason,
         layer: st.toc ? st.toc.layer : 0,
       });
+      /* ★ D-083（复测 4.1）：开关与红线冲突时**不许静默**。
+         原来这一路只有上面那条泛泛的 warn，用户看不出「我开了 AI，为什么它不答」。
+         这里单独给一条能直接对上的日志 + 一个独立计数，让 UI/state 能显示「有几个小节
+         本来可以答、但因为不支持而跳过」。每节只记一次（本分支每节只走一次）。 */
+      if (kind === TASK_KIND.QUIZ) {
+        const conflict = quizMode !== 'skip' || aiEnabled;
+        this.counters.skippedQuizUnsupported = (this.counters.skippedQuizUnsupported || 0) + 1;
+        if (conflict) {
+          logger.warn('QUIZTAB', '开关已开但不支持独立测验小节：本节按红线跳过（不是失败，会计入 skippedQuizUnsupported）', {
+            section: this._currentTitle,
+            chapterQuiz: quizMode,
+            ai: aiEnabled ? 'on' : 'off',
+            action: decision.action,
+            note: '独立 kind=quiz 小节永不点击；chapterQuiz 只对视频节内的「章节测验标签」生效',
+          });
+        }
+      }
       /* ★ 2026-11-16（D-026）：直播回放任务点。
          它没有 <video>、没有 objectid，播放器在独立的 zhibo 标签页里，
          所以绝不复用下面的「无视频 → 跳过/切节」路径，也不复用 play（视频路径
@@ -1271,6 +1337,48 @@ class LearnMachine {
     return 'save';
   }
 
+  /**
+   * ★ D-083（复测 4.1 第二条）：视频节「所有视频播完」这一刻，把**测验决策**打出来。
+   *
+   * 为什么必须加：`maybeHandleChapterQuiz` 只在这条路径上被调用，而且「没有测验标签」
+   * 时它**静默 return 'none'**（`machine.js` 那行 `if (!tab || !tab.present) return 'none'`）。
+   * 于是复测看到「QUIZTAB 零行」时，无法区分两种完全不同的情况：
+   *   (a) 这些视频节本来就没有测验标签 → 开关没问题，只是没东西可答；
+   *   (b) 有标签但根本没走到这段代码 → 那才是 bug。
+   * 这一行把两件事分开，每节一次，节流到「同一节不重复打」。
+   */
+  _noteQuizDecision(st) {
+    try {
+      const chapter = this.currentChapterTitle(st);
+      const tab = st && st.quizTab;
+      const present = !!(tab && tab.present);
+      const mode = this._chapterQuizMode();
+      const ai = !!(process.env.CX_LLM_ASK_URL || process.env.CX_LLM_MODEL);
+      let decision;
+      if (mode === 'skip') decision = 'skip-by-mode';
+      else if (!present) decision = 'no-quiz-tab';
+      else if (this._quizTabDoneFor === chapter) decision = 'already-handled-this-chapter';
+      else decision = 'will-open-tab';
+      const payload = {
+        section: this._currentTitle,
+        chapter,
+        tabPresent: present,
+        tabTitle: (tab && tab.title) || '',
+        chapterQuiz: mode,
+        ai: ai ? 'on' : 'off',
+        decision,
+      };
+      /* 返回给测试/调用方；日志按「同一节」节流，返回值不节流。 */
+      this._quizDecision = payload;
+      const key = String(this._currentTitle || '') + '|' + String(chapter || '') + '|' + String(this._currentChapterIdValue || '');
+      if (this._quizDecisionKey !== key) {
+        this._quizDecisionKey = key;
+        logger.info('QUIZTAB', '章节测验决策（D-083：区分「没标签」与「没走到」）', payload);
+      }
+      return payload;
+    } catch (_) { return this._quizDecision || null; }
+  }
+
   async maybeHandleChapterQuiz(st) {
     /* ★★★ 2026-10-31 修：开关只认配置，不再读环境变量 ★★★
        原实现是：
@@ -1288,7 +1396,20 @@ class LearnMachine {
     const chapter = this.currentChapterTitle(st);
     if (this._quizTabDoneFor === chapter) return 'none';
     const tab = st.quizTab;
-    if (!tab || !tab.present) return 'none';
+    /* ★ D-083：这条静默返回是本轮「不可观测」的根源 —— 保持返回语义不变，
+       但补一行原因，配合 _noteQuizDecision 一起看。
+       ★ 必须按节节流：视频播完那一拍会反复进这里，不节流会每拍刷一行（实测 11 行/节），
+         既吵又拖慢 tick（真机上还可能把「无进展」判据推向误杀）。 */
+    if (!tab || !tab.present) {
+      const nk = String(this._currentTitle || '') + '|' + String(chapter || '');
+      if (this._quizNoTabKey !== nk) {
+        this._quizNoTabKey = nk;
+        logger.info('QUIZTAB', '本节没有「章节测验」标签，按无测验处理（不是失败）', {
+          section: this._currentTitle, chapter, chapterQuiz: this._chapterQuizMode(),
+        });
+      }
+      return 'none';
+    }
 
     // 还没点开过测验标签 → 点它
     const r = await this.clickFound(tab.frameId, 'quizTab');
@@ -2574,10 +2695,19 @@ class LearnMachine {
           if (!this._cardScan.has(nk)) {
             this._cardScan.set(nk, { media: 0, finished: 0, noTarget: true });
           }
+          /* ★ D-083（复测第六节 4）：把「当前卡片 DOM 摘要」直接带进这条 warn。
+             背景：D-082 把取证方式设计成「cardDom 卡住时手动 --export-repro」，
+             而 D-081 的 noTarget 软放行**正好让 document 卡不再卡住** —— 两个版本目标互相抵消，
+             「症状还在屏幕上」的前提消失，证据再也采不到。
+             现在改为**在这里自动落盘**：跑课顺手就把结构带回来，不需要人工抓现场。 */
+          const cardDomSummary = this._cardDomSummary();
           logger.warn('ADVANCE', '这张卡片没有目标类任务点（document/课件类，已知不支持），记为已处理并放行', {
             title: col.title, cardid: nk.slice(0, 16), waitedMs: waited,
             note: 'D-081：不再让它把并集永久判成 false',
+            cardDom: cardDomSummary,
+            hint: 'D-083：结构摘要见 cardDom；完整摘要已写入 diagnostics/*document_card_seen.json',
           });
+          await this._captureDocumentCardSnapshot(st, col, nk);
           this._cardAwait = null;
           return null;
         }
@@ -3447,6 +3577,86 @@ class LearnMachine {
   }
 
   /**
+   * ★ D-083：当前卡片 DOM 摘要的**日志版**（不是复现包版）。
+   *
+   * 只给诊断必需的三样：任务点容器数、本卡任务点类型分布、结构骨架。
+   * 完整脱敏投影仍在 repro.js 的 sanitizeCardDom；这里只取够看的那几项，
+   * 避免把 150 个节点全塞进一行日志。
+   * @returns {{attaches:number,kinds:object,tags:string,iframes:number}|null}
+   */
+  _cardDomSummary() {
+    try {
+      const cd = this._lastCardDom;
+      const inv = (this._lastInventory && this._lastInventory.tasks) || [];
+      const kinds = {};
+      for (const t of inv) {
+        const k = String((t && t.kind) || 'unknown');
+        kinds[k] = (kinds[k] || 0) + 1;
+      }
+      if (!cd || !Array.isArray(cd.nodes)) {
+        return { attaches: Number(cd && cd.attach) || 0, kinds, tags: '', iframes: 0 };
+      }
+      const seen = [];
+      let iframes = 0;
+      for (const n of cd.nodes) {
+        const tag = String((n && n.tag) || '');
+        if (!tag) continue;
+        if (tag === 'iframe') iframes += 1;
+        if (seen.indexOf(tag) < 0 && seen.length < 12) seen.push(tag);
+      }
+      return {
+        attaches: Number(cd.attach) || 0,
+        kinds,
+        tags: seen.join(','),
+        iframes,
+        nodes: cd.nodes.length,
+      };
+    } catch (_) { return null; }
+  }
+
+  /**
+   * ★ D-083：document/课件卡命中 noTarget 时**无条件**落一张诊断快照（每节最多一次）。
+   *
+   * 为什么单独一个方法而不复用 captureProblemSnapshot：
+   *   那个函数带截图（~1s）且会按 reason 决定是否 pause；document 卡本来没有视频在播，
+   *   我们只要结构 + 任务点，不要截图，也不想在切卡流程里多停一拍。
+   * 落盘内容刻意与 captureProblemSnapshot 的 `cardDom` 字段同名同形，
+   * 这样 `--export-repro` 不需要任何改动就能把它带进复现包。
+   * @returns {Promise<string>} 快照路径；失败返回空串
+   */
+  async _captureDocumentCardSnapshot(st, col, cardid) {
+    if (this._docSnapDone) return '';
+    this._docSnapDone = true;
+    try {
+      const base = process.env.CX_STATE_DIR || path.join(__dirname, '..', '..', '.state');
+      const dir = path.join(base, 'diagnostics');
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const payload = {
+        at: new Date().toISOString(),
+        reason: 'document_card_seen',
+        section: this._currentTitle,
+        cardTitle: (col && col.title) || '',
+        cardid: String(cardid || '').slice(0, 64),
+        tasks: (this._lastInventory && this._lastInventory.tasks) || [],
+        cardDom: this._lastCardDom || null,
+        counters: this.counters,
+        note: 'D-083：document/课件卡不支持推进，这里只留结构给下一版定判据',
+      };
+      const jsonPath = path.join(dir, stamp + '-document_card_seen.json');
+      fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
+      logger.info('DIAG', '已保存 document 卡片结构快照（D-083，供下一版定判据）', {
+        json: jsonPath, cardid: String(cardid || '').slice(0, 16),
+        nodes: (this._lastCardDom && this._lastCardDom.nodes && this._lastCardDom.nodes.length) || 0,
+      });
+      return jsonPath;
+    } catch (e) {
+      logger.warn('DIAG', 'document 卡片快照保存失败（不影响主流程）', { error: String((e && e.message) || e) });
+      return '';
+    }
+  }
+
+  /**
    * ★ D-074（复测 U4）：把「并集」从**闸门**升级为**判据**的出口。
    *
    * 死循环根因是循环依赖：
@@ -3878,10 +4088,15 @@ class LearnMachine {
     this._cardSwitchAt = 0;                 /* D-073：换节清换卡豁免窗口 */
     this._sectionStuckSince = 0;            /* D-074：换节清「结不了论」计时 */
     this._lastPlayingTime = 0;              /* D-076：换节清「上次播放位置」 */
+    this._quizDecisionKey = '';             /* D-083：换节重新允许打一次测验决策日志 */
+    this._quizNoTabKey = '';                /* D-083：换节重新允许打一次「没有测验标签」日志 */
     this._lastPlayingKey = '';              /* D-079：换节清「上次播放的视频身份」 */
     this._maxAdvanceThisSection = 0;        /* D-077：本节最大实际推进秒数 */
     this._proactiveSnapTicks = 0;           /* D-078：主动快照的拍数计数 */
     this._proactiveSnapDone = false;        /* D-078：本节已主动拍过快照 */
+    this._docSnapDone = false;              /* D-083：本节已落过 document 卡结构快照 */
+    this._quizDecisionKey = '';             /* D-083：本章测验决策日志的节流键 */
+    this._quizNoTabKey = '';               /* D-083：「没有测验标签」日志的节流键 */
     this._maxProgressThisSection = 0;       /* D-077：本节最大进度百分比 */
     this._videoEntryTime = new Map();       /* D-077：本节各视频的进节 currentTime */
     this._videoEntryPct = new Map();        /* D-079：本节各视频的进节 progress（pct 增量用） */

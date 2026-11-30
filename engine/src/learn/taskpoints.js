@@ -69,9 +69,24 @@ function _resetHandlers() { _handlers.clear() }
 async function decideTaskPoint(kind, ctx) {
   const k = String(kind || TASK_KIND.UNKNOWN);
 
-  /* ★ 红线：计分作业永不触碰。放在最前面，任何 handler 都覆盖不了。 */
+  /* ★ 红线：计分作业永不触碰。放在最前面，任何 handler 都覆盖不了。
+     ★ D-083（复测 4.1）：红线**不变**，但必须把「开关此刻是什么状态」写进 reason ——
+     否则用户开了 AI 作答、看到这些小节被跳过并计入 skipped，却不知道是自己没生效，
+     还是被红线挡了。action 仍是 never；这只是在同一结论上补一条可读的依据。 */
   if (k === TASK_KIND.QUIZ) {
-    return { action: 'never', reason: '计分作业/章节测验：只识别，绝不点击或作答' };
+    const c = ctx || {};
+    const mode = String(c.quizMode || '');
+    const ai = c.aiEnabled === true;
+    let why;
+    if (mode && mode !== 'skip') {
+      why = '开关已开（chapterQuiz=' + mode + ' / AI=' + (ai ? 'on' : 'off')
+        + '）但独立测验小节不自动作答，仅视频节内的「章节测验标签」受该开关控制';
+    } else if (ai) {
+      why = 'AI 已开但 chapterQuiz=skip（或未设置），章节测验一律不碰';
+    } else {
+      why = 'chapterQuiz=skip / AI 未开，章节测验不触碰';
+    }
+    return { action: 'never', reason: '计分作业/章节测验：只识别，绝不点击或作答（' + why + '）' };
   }
   if (k === TASK_KIND.VIDEO) {
     return { action: 'play', reason: '视频任务点：交给播放推进流程' };

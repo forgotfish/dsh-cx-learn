@@ -2,6 +2,35 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.14] — 2026-11-30
+
+### 这版不加功能，只让「为什么」看得见（D-083）
+
+前三轮复测的结论是**看课闭环**（`toc_end_reached` / 20 正样本 / 零 `card_detect_timeout`）。
+剩下的全是「看得见」问题：用户开了 AI 以为在答题、以为 document 卡在推进、长跑断了不知道停在哪。
+本版把这四处静默改成可观测，**判定路径一行没动**。
+
+- **quiz 红线不再静默**：`decideTaskPoint('quiz')` 的 `reason` 写明当时开关状态
+  （`chapterQuiz=save / AI=on` → 「独立测验小节不自动作答」）。`action` 仍是 `never`，红线未动。
+- **新计数 `skippedQuizUnsupported`**：独立测验小节跳过时单独 +1（混在 `skipped` 里看不出来），
+  开关开着时额外一条 `QUIZTAB / 开关已开但不支持独立测验小节` 告警。
+- **测验决策日志**：每章一行 `decision ∈ skip-by-mode / no-quiz-tab / will-open-tab /
+  already-handled-this-chapter` —— 下一轮复测能一眼区分「没标签」和「没走到」。
+- **document 结构自动回流**：`noTarget` 放行时把卡片结构摘要打进入日志，并落一张
+  `diagnostics/*-document_card_seen.json`（带完整 `cardDom`）。跑课顺手就采，不用人工抓现场。
+- **purge 加固**：临时 profile 删除退避到 ~20s；仍失败则落 `purge-pending.json`，
+  **下次启动前补清** —— 治「带着过期 cookie 启动」（比「删不掉」危害更大）。
+- **停机可定位**：`learn.json` / `state.json` 新增 `resume`
+  `{section,index,total,done,remaining,elapsedMs}`；`LOGIN_REQUIRED` 时打一行「下次登录后从该节继续」。
+- 新增测试 `engine/d083-observability.test.cjs`（**48 项**，Q1~Q5 均有正反例）。
+
+### 说明
+
+- **AI 作答仍是规划中**：目录里独立成节的「测验/作业」小节一律不自动作答，README 已明说。
+  这不是补丁问题，是「计分作业能不能代答」的策略问题，留到后续大版本。
+- `maybeHandleChapterQuiz`（视频节内的「章节测验标签」通路）仍未在真机跑通 ——
+  本版只保证「遇不到时能看出来」，不保证「遇到时能答对」。
+
 ## [0.3.13] — 2026-11-29
 
 ### 新增：复现包带「当前卡片 DOM 摘要」（D-082，document 任务点取证前置）

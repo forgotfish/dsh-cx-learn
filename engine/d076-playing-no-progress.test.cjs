@@ -104,15 +104,24 @@ function mkMachine(opts) {
   {
     let t = 0;
     let tickNo = 0;
-    const { m } = mkMachine({ cfg: { safety: { sectionStuckTimeoutMs: 120 } } });
+    /* ★ 2026-11-30（D-083 回归时发现）：这里原来是 120ms，等于「5 拍真实耗时必须 <120ms」。
+       判据是**墙钟**，而一拍要读状态、写日志、偶尔存诊断快照 —— 机器一慢就先停，
+       测的是本机速度而不是「暂停后能否复位」。把窗口放大到远超 5 拍真实耗时，
+       同时**用基线变化证明计时真的复位了**（否则这条断言可能因为「压根没判」而假通过）。 */
+    const { m } = mkMachine({ cfg: { safety: { sectionStuckTimeoutMs: 5000 } } });
     m.gatherState = async () => {
       tickNo += 1;
       if (tickNo > 5) t += 5;   /* 前 5 拍卡住，之后恢复前进 */
       return makeSt({ found: true, paused: false, ended: false, progress: 10, currentTime: t, duration: 3600, frameId: 'vf', objectid: 'h_oid', readyState: 4 });
     };
-    let ticks = 0;
+    for (let i = 0; i < 5 && !m.stopReason; i += 1) await m.tick();
+    const atStall = m._lastProgressTime;
+    ok(atStall !== undefined, '前 5 拍建立了「无进展」基线（实际 ' + String(atStall) + '）');
+    let ticks = 5;
     for (; ticks < 80 && !m.stopReason; ticks += 1) await m.tick();
     ok(!m.stopReason, '★ ★ 恢复前进后不被误停（实际 ' + String(m.stopReason) + '）');
+    ok(m._lastProgressTime !== undefined && m._lastProgressTime !== atStall,
+      '★ 恢复前进后基线被重置（证明「计时真的复位」，不是「压根没判」）');
   }
 
   console.log('== P4. 停机日志带可诊断字段 ==');
