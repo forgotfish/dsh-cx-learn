@@ -75,7 +75,11 @@ function mkMachine(opts) {
     getTargetId() { return 'top'; }, shutdown() { },
   };
   const m = new E.LearnMachine(a, mkCfg(o.cfg));
-  m.advanceSection = async () => ({ progress: true, outcome: 'SECTION_ADVANCED' });
+  /* ★ D-110：透传包装，真实记账照旧，只桩掉点击/等页。 */
+  const __realAdvance = m.advanceSection.bind(m);
+  m.advanceSection = async (st2, outcome) => __realAdvance(st2, outcome);
+  m.clickFound = async () => ({ ok: true, note: 'fake' });
+  m.waitLoad = async () => true;
   return m;
 }
 
@@ -93,7 +97,7 @@ function mkMachine(opts) {
     m._cardScan = new Map([['CA', { media: 1, finished: 1 }]]);
     let advances = 0;
     const orig = m.advanceSection;
-    m.advanceSection = async (st) => { advances += 1; return orig(st); };
+    m.advanceSection = async (st, outcome) => { advances += 1; return orig(st, outcome); };
 
     const r = await m.tick();
     ok(advances >= 1, '★ ★ 整节已完成 → 直接 advance（实际 advance=' + advances + '，outcome=' + (r && r.outcome) + '）');
@@ -163,9 +167,17 @@ function mkMachine(opts) {
     m._cardScan = new Map();
     let advances = 0;
     const orig = m.advanceSection;
-    m.advanceSection = async (st) => { advances += 1; return orig(st); };
+    m.advanceSection = async (st, outcome) => { advances += 1; return orig(st, outcome); };
+    /* ★ D-110：现在 orig 是**真实** advanceSection（记账在它内部），
+       它会一路走到 pickNextSection 并正常收尾，所以这里要桩掉点击/等页。 */
+    m.clickFound = async () => ({ ok: true, note: 'fake' });
+    m.waitLoad = async () => true;
     await m.tick();
-    ok(advances >= 1 && !m.stopReason,
+    /* 要守的语义没变：**不许硬停在 card_detect_timeout**。
+       真实 advanceSection 走完后停在 toc_end_reached 是正常收尾（在 NORMAL_STOP 里），
+       以前这条写 `!m.stopReason` 是因为桩函数根本不导航、永远不停；
+       那不是产品行为，是桩造成的假象。 */
+    ok(advances >= 1 && m.stopReason !== 'card_detect_timeout',
       '★ ★ 整节已完成时不会硬停（advance=' + advances + '，stop=' + String(m.stopReason) + '）');
   }
 

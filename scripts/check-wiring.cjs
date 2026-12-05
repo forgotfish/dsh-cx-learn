@@ -167,6 +167,16 @@ for (const f of files) {
       const after = code.slice(start + name.length);
       const lineBefore = before.slice(before.lastIndexOf('\n') + 1);
       if (/^\s*$/.test(lineBefore) && /^\s*:/.test(after)) continue; // 对象键
+      /* ★ D-097：对象键判定原来只认「整行只有缩进 + 名字 + 冒号」，
+         于是 `lastSection: pkg.section ? { titleKind: pkg.section.titleKind }` 这种
+         **行内对象（三元/箭头里）** 会被误报成「漏接线」（repro-cli.js L98 实测）。
+         现在补一条：名字后面紧跟冒号、且前面那个非空白字符是 { , ( [ 之一 → 也是对象键。 */
+      if (/^\s*:/.test(after)) {
+        /* 去掉尾随空白再取最后一个字符 —— 否则 `{ titleKind:` 这种（名字前有空格）
+           取到的是空串，判定永远不成立。 */
+        const prevNonWs = (before.replace(/\s+$/, '').match(/.$/) || [''])[0];
+        if (/[{,(\[]$/.test(prevNonWs)) continue;
+      }
       if (/^\s*\(/.test(after) && /[{,]\s*$/.test(lineBefore)) continue; // 对象方法定义
       missing.push({ name, owner, line: before.split('\n').length });
       break;

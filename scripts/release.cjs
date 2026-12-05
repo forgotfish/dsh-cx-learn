@@ -66,13 +66,18 @@ log('============================================');
 log('\n[1/5] 工作区检查');
 const st = run('git', ['status', '--porcelain']);
 if (st.status !== 0) die('git status 失败: ' + (st.stderr || ''));
-const dirty = String(st.stdout || '').split('\n').filter((l) => l.trim() && !/^\?\?\s+(\.agent-teams\/|HANDOFF-)/.test(l));
+/* ★ D-108：这里原来有一句特判放行 —— 未跟踪的 .agent-teams/ 与 HANDOFF-* 不算脏。
+   那是治症状不治根：放行的后果是这类垃圾能无期限堆在工作区，只要没人主动翻就永远发现不了
+   （实测留了数周 40KB）。现在它们已进 .gitignore，git status 根本不会列出，
+   这段特判就成了「看着在用、其实没用」的死代码 —— 按本项目的规矩，删掉。
+   干净就该是干净：与其靠人盯着清单删，不如让对方压根不出现。 */
+const dirty = String(st.stdout || '').split('\n').filter((l) => l.trim());
 if (dirty.length) {
   log('  未提交改动：');
   dirty.forEach((l) => log('    ' + l));
   die('工作区不干净，先提交再发版。');
 }
-log('  ✓ 干净（忽略本地未跟踪的 .agent-teams/ 与 HANDOFF-*.md）');
+log('  ✓ 干净');
 
 /* ---------------- 2. 预检：版本一致性 ---------------- */
 log('\n[2/5] 版本一致性（package.version == CHANGELOG 顶部）');

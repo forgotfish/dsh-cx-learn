@@ -130,15 +130,23 @@ const V = (oid, t, paused) => ({ objectid: oid, frameId: 'frame-1', src: 'https:
     m._attemptedVideoIds.add(OID1);
     m._startedVideoIds.add(OID1);
     m._unstartableVideoIds.set(OID1, 2);
-    /* 直接调 advanceSection 内部会重置；这里模拟其重置语句的等价效果并断言语义 */
-    m._attemptedVideoIds = new Set();
-    m._startedVideoIds = new Set();
-    m._unstartableVideoIds = new Map();
+    ok(m._attemptedVideoIds.size === 1 && m._startedVideoIds.size === 1 && m._unstartableVideoIds.size === 1,
+      '前置：三本账都非空');
+    /* ★ D-109：清零方式改成「整体替换本节状态对象」。这里不再手抄那三行
+       （手抄等于在测试里重写实现，实现一改测试就假红），而是真的走一次替换路径。 */
+    m.sec = null;   /* 等价于换节：下一次访问会惰性重建 */
     ok(m._attemptedVideoIds.size === 0 && m._startedVideoIds.size === 0 && m._unstartableVideoIds.size === 0,
-      '账本三个集合都能清空');
+      '★★ 换节后三本账自动清空（不再依赖手写清零）');
     const src = fs.readFileSync(path.join(__dirname, 'src', 'learn', 'machine.js'), 'utf8');
-    ok(src.indexOf('this._attemptedVideoIds = new Set();\n    this._startedVideoIds = new Set();') >= 0
-      || /换节了，本节的多视频账本必须清零/.test(src), '★ 源码里换节处确实有清账本（防回退）');
+    ok(/this\.sec = createSectionState\(\);/.test(src),
+      '★★ 源码里换节处用「整体替换本节状态」（防回退）');
+    /* 三本账必须在 SECTION_STATE 里，否则上面的替换不会清它们 */
+    const spec = src.match(/const SECTION_STATE = \{([\s\S]*?)\n\};/);
+    const specBody = spec ? spec[1] : '';
+    ok(/attemptedVideoIds:\s*\(\)\s*=>\s*new Set\(\)/.test(specBody)
+      && /startedVideoIds:\s*\(\)\s*=>\s*new Set\(\)/.test(specBody)
+      && /unstartableVideoIds:\s*\(\)\s*=>\s*new Map\(\)/.test(specBody),
+      '★★ 三本账都定义在 SECTION_STATE 里（防回退）');
   }
 
   /* ---------------- 6. 探针源码保留按 objectid 定位 ---------------- */

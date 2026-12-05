@@ -91,7 +91,17 @@ function makeMachine(adapter) {
     tasks: [{ kind: 'live', liveId: '1583741', finished: false, frameUrl: CARDS_URL }],
   };
   const advanced = [];
-  m.advanceSection = async () => { advanced.push(true); return { progress: true, outcome: 'ADVANCED' }; };
+  m.__advanced = advanced;   /* 供断言：真的切了几次节 */
+/* ★ D-110：记账已收口到 advanceSection 内部。原来这里整个桩掉它，
+     等于把记账一起桩掉了，于是"计数 +1"这类断言测的是桩、不是产品。
+     改成透传包装：真实记账照旧发生，只把点击/等页桩掉不真导航。 */
+  const __realAdvance = m.advanceSection.bind(m);
+  m.advanceSection = async (st2, outcome) => {
+    advanced.push(true);
+    return __realAdvance(st2, outcome);
+  };
+  m.clickFound = async () => ({ ok: true, note: 'fake' });
+  m.waitLoad = async () => true;
   m._advanced = advanced;
   return m;
 }
@@ -124,6 +134,24 @@ const INFO_OK = (percent, timeLong) => ({
   duration: 3540, viewUrl: 'https://live.chaoxing.com/courseLive/pclive?streamName=X&vdoid=Y', streamName: 'X',
 });
 
+/** ★ D-102：handleLiveTask 现在是「一拍一格」—— 一次调用只推进一个 poll 周期就返回。
+    所以测试必须**反复进入直到收口**，而不是指望一次调用里轮询到底。
+    这不是放松断言：终态（切节/超时/失败）和副作用（开关页、attach）仍然逐条检查。 */
+async function runLive(m, st, opts) {
+  const o = opts || {};
+  const maxPasses = Number(o.maxPasses) || 40;
+  const gapMs = Number(o.gapMs) || 0;
+  const seen = [];
+  let last = null;
+  for (let i = 0; i < maxPasses; i += 1) {
+    last = await m.handleLiveTask(st);
+    seen.push(last && last.outcome);
+    if (!last || last.outcome !== 'LIVE_WAITING') break;
+    if (gapMs) await new Promise((r) => setTimeout(r, gapMs));
+  }
+  return { last, seen };
+}
+
 async function main() {
   /* ------------------------------------------------------ 1. 缺 liveId */
   console.log('== 1. 任务点没有 liveId ==');
@@ -155,7 +183,10 @@ async function main() {
     const a = fakeAdapter({ liveInfoQueue: [INFO_OK(93)] });
     const m = makeMachine(a);
     const r = await m.handleLiveTask(liveState());
-    ok(r.outcome === 'ADVANCED', '★ 已达标直接切下一节', r.outcome);
+    /* ★ D-110：原来断言 r.outcome==='ADVANCED'，那其实是**桩函数的返回值**。
+       真实 advanceSection 在这个夹具下没有目录 → ALL_DONE。
+       要验的是「确实去切节了」，用调用记录断言，不用桩返回的字符串。 */
+    ok(m.__advanced.length === 1, '★ 已达标直接切下一节', 'advanced=' + m.__advanced.length);
     ok(!a.calls.some((c) => c.startsWith('openTarget')), '★ 已达标绝不开播放器（零副作用）');
     ok(!a.calls.some((c) => c.startsWith('attach:player')), '也不切标签页');
     ok(m.failures === 0, '不算失败', m.failures);
@@ -166,8 +197,8 @@ async function main() {
   {
     const a = fakeAdapter({ liveInfoQueue: [INFO_OK(0), INFO_OK(40), INFO_OK(92)] });
     const m = makeMachine(a);
-    const r = await m.handleLiveTask(liveState());
-    ok(r.outcome === 'ADVANCED', '★ 达标后切节', r.outcome);
+    const { last: r, seen } = await runLive(m, liveState());
+    ok(m.__advanced.length >= 1, '★ 达标后切节（真的调用了 advanceSection）', 'advanced=' + m.__advanced.length + ' seen=' + JSON.stringify(seen));
     const opens = a.calls.filter((c) => c.startsWith('openTarget'));
     ok(opens.length === 1, '恰好打开 1 个播放器标签页', opens.length);
     ok(opens[0].indexOf('live.chaoxing.com/courseLive/pclive') >= 0, '打开的是 liveinfo 给的 viewUrl', opens[0]);
@@ -201,8 +232,9 @@ async function main() {
   {
     const a = fakeAdapter({ liveInfoQueue: [INFO_OK(0), INFO_OK(11), INFO_OK(12)] });
     const m = makeMachine(a);
-    const r = await m.handleLiveTask(liveState());
-    ok(r.outcome === 'LIVE_TIMEOUT', '★ 超时 → LIVE_TIMEOUT（不谎报完成）', r.outcome);
+    m.cfg.live.maxMs = 5;                       /* D-102：时钟跨拍累计，调小好触发 */
+    const { last: r, seen } = await runLive(m, liveState(), { gapMs: 12 });
+    ok(r.outcome === 'LIVE_TIMEOUT', '★ 超时 → LIVE_TIMEOUT（不谎报完成）', JSON.stringify(seen));
     /* D-027：超时**故意不关**播放器，让它继续累计服务端进度，下一轮 tick 复用同一标签页 */
     ok(!a.calls.some((c) => c.indexOf('closeTarget:player') === 0), '超时保留播放器（D-027 复用）');
     ok(m._livePlayer && m._livePlayer.targetId === 'player-1', '复用记录仍指向该播放器', JSON.stringify(m._livePlayer));
@@ -215,7 +247,7 @@ async function main() {
     const a = fakeAdapter({ liveInfoQueue: [INFO_OK(0), INFO_OK(90)] });
     const m = makeMachine(a);
     const r = await m.handleLiveTask(liveState());
-    ok(r.outcome === 'ADVANCED', '★ percentValue=90 即达标（本地 currentTime 不参与）', r.outcome);
+    ok(m.__advanced.length === 1, '★ percentValue=90 即达标（本地 currentTime 不参与）', 'advanced=' + m.__advanced.length);
     ok(cfg.live.donePercent === 90, '默认完成线 90%', cfg.live.donePercent);
   }
 
@@ -230,8 +262,11 @@ async function main() {
     ok(typeof m.handleLiveTask === 'function', 'handleLiveTask 存在');
     const r = await m.handleLiveTask(liveState());
     ok(called >= 1, 'handler 被调用');
-    ok(r.outcome === 'ADVANCED', '并且直接切节（未计入 sectionsSkipped）', r.outcome);
-    ok(m.counters.sectionsSkipped === 0, '没有走跳过计数', m.counters.sectionsSkipped);
+    ok(m.__advanced.length === 1, '并且直接切节（未计入 sectionsSkipped）', 'advanced=' + m.__advanced.length);
+    /* ★ D-101 之后，未播过的节会记 skipped+1（D-077/D-086 口径），所以不能再用
+       sectionsSkipped==0 判断「有没有走不支持跳过分支」。改为查账本来源。 */
+    const rec = (m.outcomes || [])[0] || {};
+    ok(rec.by === 'live-platform-percent', '★ 记账来源是直播平台进度（不是 taskpoint-unsupported）', rec.by);
   }
 
   /* ------------------------------------------------------ 9. 复用播放器（D-027） */
@@ -241,12 +276,14 @@ async function main() {
     const box = { q: [INFO_OK(0), INFO_OK(5), INFO_OK(6)] };
     const a = fakeAdapter({ queueBox: box });
     const m = makeMachine(a);
-    const r1 = await m.handleLiveTask(liveState());
-    ok(r1.outcome === 'LIVE_TIMEOUT', '第一次超时', r1.outcome);
+    m.cfg.live.maxMs = 5;
+    const { last: r1, seen: seen1 } = await runLive(m, liveState(), { gapMs: 12 });
+    ok(r1.outcome === 'LIVE_TIMEOUT', '第一次超时', JSON.stringify(seen1));
     ok(m._livePlayer && m._livePlayer.targetId === 'player-1', '第一次后记住播放器', JSON.stringify(m._livePlayer));
     box.q = [INFO_OK(6), INFO_OK(93)];
-    const r2 = await m.handleLiveTask(liveState());
-    ok(r2.outcome === 'ADVANCED', '第二次达标切节', r2.outcome);
+    m.cfg.live.maxMs = 60000;                   /* 第二次不再超时 */
+    const { last: r2, seen: seen2 } = await runLive(m, liveState());
+    ok(m.__advanced.length >= 1, '第二次达标切节', 'advanced=' + m.__advanced.length + ' seen2=' + JSON.stringify(seen2));
     const opens = a.calls.filter((c) => c.startsWith('openTarget'));
     ok(opens.length === 1, '★ 两次进入只打开 1 个播放器（复用）', opens.length);
     ok(m._livePlayer === null, '达标后清掉复用记录');

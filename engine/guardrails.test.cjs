@@ -31,7 +31,12 @@ const cfg = E.mergeConfig(E.CONFIG, {
   humanize: { clickDelayMs: [1, 1], sectionCooldownMs: [1, 1], quizThinkMs: [1, 1], longPauseEveryOps: [99, 99], longPauseMs: [1, 1], pollMs: [1, 1] },
   /* 把 30 秒的风控等待压到 20ms，只为让测试快；判据与真实一致 */
   detect: { retryWaitMs: 20, retryJitterMs: 1, maxRetries: 2 },
-  safety: { maxLoadRetries: 3 }
+  safety: { maxLoadRetries: 3 },
+  /* ★ D-100 之后 ai.dryRun 默认 true（安全默认：只判定不点选）。
+     这个文件测的是**答题与保存流程本身**（点几个选项、点保存、点提交、批量回退），
+     所以必须显式关掉干跑 —— 否则测的就不是「怎么点」而是「不点」。
+     注意这是**测试声明意图**，不是放松断言：D-100 的拦截由 d100-dryrun.test.cjs 专门守。 */
+  ai: { dryRun: false }
 });
 E.humanize.configure(cfg.humanize);
 
@@ -530,8 +535,19 @@ function state(over) {
       m._lastVideos = videos;
       return stPlayed;
     };
+    /* ★ D-110：不能再把 advanceSection 整个替换成桩函数 ——
+       记账已经收口到 advanceSection 内部，桩掉它等于把记账也桩掉了，
+       于是这条断言测的就不是产品行为，而是"我自己写的桩有没有记账"。
+       改成桩住它内部那两步（点目录 / 等加载），让真实 advanceSection 跑：
+       记账是它做的，才值得断言。 */
     let advances = 0;
-    m.advanceSection = async () => { advances += 1; return { progress: true, outcome: 'ADVANCED' }; };
+    const realAdvance = m.advanceSection.bind(m);
+    m.advanceSection = async (st2, outcome) => {
+      advances += 1;
+      return realAdvance(st2, outcome);
+    };
+    m.clickFound = async () => ({ ok: true, note: 'fake' });
+    m.waitLoad = async () => true;
     m.confirmVideoWatched = async () => 1;   // 平台已确认（待办降到 1）
     m.maybeHandleChapterQuiz = async () => 'none';
     const r = await m.tick();
@@ -543,7 +559,11 @@ function state(over) {
       '★ 本节结论只记一次（completed+skipped = 1，实际 completed=' + m.counters.sectionsCompleted + ' skipped=' + m.counters.sectionsSkipped + '）');
     ok(m.counters.sectionsSkipped === 1,
       '★ D-077：进节时已播完（本轮推进 0）→ 记 skipped（实际 skipped=' + m.counters.sectionsSkipped + '）');
-    ok(r.outcome === 'ADVANCED', '本拍 outcome=ADVANCED（实际 ' + r.outcome + '）');
+    /* ★ D-110：这条以前断言 r.outcome === 'ADVANCED'，那是**桩函数的返回值**，
+       不是产品行为。真实 advanceSection 在这个夹具下的结论是 ALL_DONE：
+       目录只有一节（就是当前节）且任务点全完成 → pickNextSection 判「后面没有节了」。
+       计数已经在入口做完（本节结论只记一次），这才是这条用例要守的东西。 */
+    ok(r.outcome === 'ALL_DONE', '本拍 outcome=ALL_DONE（目录仅本节且已全完成，实际 ' + r.outcome + '）');
   }
 
   /* 【29】任务点全部来自别的 knowledgeid（stale）→ 不得据此判完成，也不得切节 */

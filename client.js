@@ -429,7 +429,19 @@ window.__ModuleLoader__.load({
           (c.enc ? '&enc=' + c.enc : ''))
         setUrl(u)
         setDirty(true)
-        setMsg({ kind: 'ok', text: '已选课程 ' + (c.title ? c.title.slice(0, 20) : c.courseId) + '，点「保存配置」生效' })
+        /* ★ D-084（复测 §7.1）：**选课即落盘**。
+           原来是 setUrl + setDirty，提示「点保存配置生效」—— 复测就是这么踩的：
+           选了新课，直接点开始，跑的还是旧课（配置里 courseUrl 没变）。
+           这种「有一步必须记得按」的交互，迟早会有人漏；漏了还会静默跑错课，代价不小。
+           这里直接写回配置，把「保存」这一步从流程里去掉。 */
+        try {
+          const body = Object.assign(cfgBody(), { courseUrl: u })
+          jpost('/config', body).then((r) => {
+            if (r && r.ok === false) setMsg({ kind: 'err', text: '已选课程，但保存到配置失败：' + (r.error || '未知原因') })
+            else setDirty(false)
+          }).catch(() => setMsg({ kind: 'err', text: '已选课程，但保存到配置失败（网络错误）' }))
+        } catch { /* 忽略：至少本地状态已更新 */ }
+        setMsg({ kind: 'ok', text: '已切换并保存课程 ' + (c.title ? c.title.slice(0, 20) : c.courseId) })
       }
 
       const runningFlag = !!st?.running
@@ -523,7 +535,26 @@ window.__ModuleLoader__.load({
                 '上次启动 ' + new Date(st.state.startedAt).toLocaleString() +
                 ' · 模式 ' + (st.state.mode || '-') +
                 ' · 上限 ' + (st.state.maxSections || '-') + ' 节')
-            : null),
+            : null,
+          /* ★ D-086（B）：把语义结论摆在界面上。
+             旧版这里只有「空闲」两个字，用户看不出上一轮到底刷成了没有。
+             可疑轮次（一节没真播、也没有可信的「早就完成」）必须显眼提示。 */
+          (function () {
+            const sum = st?.state?.summary
+            if (!sum || !sum.total) return null
+            const line = '真播完成 ' + (sum.played || 0) + ' 节' +
+              ' · 平台确认 ' + (sum.platformConfirmed || 0) + ' 节' +
+              ' · 不支持 ' + (sum.skippedUnsupported || 0) + ' 节' +
+              (sum.unverified ? ' · ⚠ 未验证 ' + sum.unverified + ' 节' : '')
+            return h('div', {
+              'data-cx-hint': '',
+              'data-cx-bad': (sum.suspect || st?.state?.suspectResult) ? '' : undefined,
+              style: (sum.suspect || st?.state?.suspectResult) ? { color: '#b91c1c' } : undefined,
+            }, '上轮结论：' + line +
+              ((sum.suspect || st?.state?.suspectResult)
+                ? ' —— 这一轮**没有**刷成，请核对课程目录'
+                : ''))
+          })()),
 
         // 内核选择卡
         h('div', { 'data-cx-card': '', 'data-cx-tab-of': '内核' },

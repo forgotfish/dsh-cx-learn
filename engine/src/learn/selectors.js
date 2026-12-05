@@ -18,7 +18,7 @@
  * 解析元素（避免矩形过期）。iframe 递归遍历由 CDP frame 树 + 逐帧求值完成。
  * ==========================================================================*/
 const SELECTORS = {
-  version: 15,
+  version: 21,
   /* 目录节点候选（第二层结构特征）
      ★★★ 2026-10-30 实测：**同一个课程存在两套目录页**，两套都要能读：
        A) mooc2-ans/mycourse/studentcourse  → 新版 **.chapter_item**（85 个）
@@ -52,6 +52,11 @@ const SELECTORS = {
      （0 = 已全部完成）。实测：旧版 studentstudy 页每节都有这个 input
      （已完成的小节没有，靠 icon_Completed 判），新版 studentcourse 页为 0 个。 */
   tocUnfinishCountSel: 'input.jobUnfinishCount',
+  /* ★ D-104：任务点**总数**（分母）。旧版 studentstudy 页的每节有这个隐藏 input，
+     value 就是该节任务点总数；新版没有 —— 那时改从 .catalog_jindu 的 "n/m" 文案取分母。
+     以前 taskTotal 字段是恒 -1（变量压根没声明），所以这张表里也就没有它，
+     现在补进来，别再让选择器散落在业务代码里（check-selectors 会拦）。 */
+  tocJobCountSel: 'input.jobCount',
   /* ★ 新版完成度：.catalog_jindu > .catalog_points_yi = 剩余未完成任务数。
      实测（studentcourse）：已完成的小节**完全没有** .catalog_jindu；
            未完成的才有，内部 .catalog_points_yi 文本是数字（如 "1"）。
@@ -93,6 +98,18 @@ const SELECTORS = {
            <div class="prev_white"><span class="num">2</span><span class="spanText">教学课件</span></div></li></ul>
      序号 1-based；num = seq-1；总数 = onclick 第 2 个参数（也等于 li 个数）。 */
   cardsTabSel: '.prev_ul li',
+  /* ★ D-097：卡片标题文本节点。
+     真机结构（见上面那段注释里的 DOM 片段）：
+       <span class="num">2</span><span class="spanText">教学课件</span>
+     探针原来直接写 li.querySelector('.spanText') —— 表外裸选择器，
+     超星改名时既不进表也没人知道。现在进表。 */
+  cardsTabTextSel: '.spanText',
+  /* ★ D-097：任务点上的**遮罩标记**（未完成/防挂机遮罩）。
+     注意：真机类名是驼峰 `.maskDiv`，而 dialogContainer 里那个 `.maskdiv` 是
+     **弹层容器**，两者不是一回事 —— 历史上就是因为大小写只差一个字母，
+     探针读遮罩、表里写着小写的容器，读代码时完全看不出来。
+     两个都留：容器在 dialogContainer（第二层），遮罩单独一个键。 */
+  jobMaskSel: '.maskDiv',
   /* 旧版完成标记 */
   doneText: ['已完成', '已完成学习'],
   doneClass: ['icon_Completed', 'bntDone', 'done', 'finish', 'finished', 'complete'],
@@ -778,7 +795,7 @@ const PAGE_PROBE_SRC = `(function () {
         var seq = m ? Number(m[1]) : out.length + 1;
         var total = m ? Number(m[2]) : lis.length;
         var tEl = null;
-        try { tEl = li.querySelector('.spanText'); } catch (e1) { tEl = null; }
+        try { tEl = li.querySelector(S.cardsTabTextSel); } catch (e1) { tEl = null; }
         out.push({
           i: out.length,
           seq: seq,
@@ -964,7 +981,37 @@ const PAGE_PROBE_SRC = `(function () {
         } catch (e3) { /* ignore */ }
       }
       var unfinish = -1;
-      /* 新版：.catalog_jindu 存在 ⇒ 有未完成任务 */
+      /* ★ D-104：taskTotal 以前**从来没赋过值** —— 下面 items.push 里写的是
+         "typeof taskTotal === 'number' ? taskTotal : -1"，而 taskTotal 这个变量
+         在这个函数里根本不存在，于是每一项都恒为 -1。
+         那不是「拿不到就退化成 -1」，是「这个字段从来没被接上」：
+         契约（adapter-contract.js）和 judge（D-085 的 unfinish/taskTotal 对照）
+         都以为它有意义，实际永远 -1，任何「未完成数 vs 任务点总数」的比较都无声失效。
+         现在按平台真实来源取值，取不到才记 -1。 */
+      var taskTotal = -1;
+      /* 新版：进度文案里的 "n/m"（已完/总数），m 就是任务点总数 */
+      try {
+        var jinduEl = it.querySelector ? it.querySelector(S.tocJinduSel) : null;
+        if (jinduEl) {
+          var txtAll = String(jinduEl.innerText || jinduEl.textContent || '');
+          var mAll = txtAll.match(/([0-9]+)\\s*\\/\\s*([0-9]+)/);
+          if (mAll) taskTotal = parseInt(mAll[2], 10);
+          if (!(taskTotal > 0)) {
+            var numElT = jinduEl.querySelector(S.tocUnfinishedNumSel);
+            var nvT = numElT ? parseInt(String(numElT.innerText || '0'), 10) : NaN;
+            /* 只有「0 个未完成」且没有分母时，才敢说总数就是 1（单任务点节） */
+            if (!isNaN(nvT) && nvT === 0) taskTotal = 1;
+          }
+        }
+      } catch (eT1) { /* ignore */ }
+      /* 旧版：input.jobCount（没有就退回 jobUnfinishCount 的同族字段） */
+      try {
+        var tc = it.querySelector ? it.querySelector(S.tocJobCountSel) : null;
+        if (tc && tc.value !== undefined) {
+          var tv = parseInt(tc.value, 10);
+          if (!isNaN(tv) && tv > 0) taskTotal = tv;
+        }
+      } catch (eT2) { /* ignore */ }
       try {
         var jindu = it.querySelector ? it.querySelector(S.tocJinduSel) : null;
         if (jindu) {
@@ -1372,12 +1419,28 @@ const PAGE_PROBE_SRC = `(function () {
           else if (/\\/modules\\/video\\//i.test(src)) kind = 'video';
           else if (/\\/modules\\/live\\//i.test(src) || /insertlive/i.test(moduleAttr)) kind = 'live';
           else if (/work|quiz|exam/i.test(src)) kind = 'quiz';
+          /* ★ D-088（真机实测 2026-12-03）：文档类必须细分，因为三类判据不同。
+             实测两个真实地址：
+               PPT/PDF → /ananas/modules/pdf/index.html
+               书籍    → https://pan-yz.chaoxing.com/screen/v2/file_xxx
+             原来一律归 'document'，导致「这节到底卡在 PPT 还是卡在书籍」看不出来。 */
+          else if (/pan-yz\\.|screen\\/v2|\\/modules\\/book\\//i.test(src)) kind = 'book';
+          else if (/\\/modules\\/pdf\\//i.test(src)) kind = 'ppt';
           else if (/pdf|doc|read|screen/i.test(src)) kind = 'document';
           else if (ifr && /insertbbs/i.test(ifr.getAttribute('module') || '')) kind = 'discussion';
           else if (el.querySelector('video,audio') || el.classList.contains(S.jobVideoClass)) kind = 'video';
           tasks.push({
             kind: kind,
-            finished: finishedByClass || finishedByLabel,
+            /* ★★ D-088：**不再把 aria-label 当作完成依据**。
+               实测（2026-12-02 政治课 + 12-03 复核）：任务点图标的 aria-label 是
+               常量文案「任务点已完成」，每一节、无论做没做，都是这一句。
+               旧代码把 finishedByClass 和 finishedByLabel 取或，因此把所有任务点
+               一律判成已完成 —— 22 节全跳过、0 错误的真正源头就在这里。
+               现在只有「容器自己带 ans-job-finished」才算完成；
+               label 单独保留成字段，仅供取证和日志，不参与判定。 */
+            finished: finishedByClass,
+            finishedByClass: finishedByClass,
+            finishedByLabel: finishedByLabel,
             label: label.slice(0, 24),
             objectid: objectid,
             liveId: liveId,
@@ -1442,7 +1505,46 @@ const PAGE_PROBE_SRC = `(function () {
         var attachCount = 0;
         try { attachCount = document.querySelectorAll(S.jobAttachSel).length; } catch (eAc) { attachCount = 0; }
         if (document.body) domWalk(document.body, 0);
-        if (domNodes.length) cardDom = { attach: attachCount, nodes: domNodes };
+        /* ★ D-085：**先把任务点本体挖出来**，再谈其它。
+           2026-12-02 真机事故复盘时，D-084 的 150 节点骨架没采到 .ans-attach-ct
+           （DFS 深度 8 + 节点上限），导致「finished=true 到底是谁给的」查不出来，
+           我因此误判成 aria-label。任务点是判定命门，必须**无条件、优先、全字段**记录：
+             cls        容器完整类名（ans-job-finished 在不在这里）
+             iconCls    图标类名（ans-job-icon-clear / -done）
+             iconLabel  图标 aria-label（旧实现会读它，但实测是常量，必须能一眼看出）
+             maskCls/maskVisible  「任务点已完成」遮罩及其**可见性**（残留类名的判别关键）
+             iframe     模块地址（video/pdf/work）
+           注意：只读，不点、不改。 */
+        var taskNodes = [];
+        try {
+          var tcs = document.querySelectorAll(S.jobAttachSel);
+          var visOf = function (el) {
+            try {
+              var cs = window.getComputedStyle(el);
+              return !!(el.offsetParent !== null && cs.display !== 'none'
+                        && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0);
+            } catch (eVis) { return null; }
+          };
+          for (var ti = 0; ti < tcs.length && ti < 12; ti++) {
+            var tc = tcs[ti];
+            var ic = tc.querySelector(S.jobIconSel);
+            var mk = tc.querySelector(S.jobMaskSel);
+            var ifr2 = tc.querySelector('iframe');
+            taskNodes.push({
+              cls: String(tc.className || '').slice(0, 120),
+              finishedCls: (function () { try { return tc.classList.contains(S.jobFinishedClass); } catch (e1) { return null; } })(),
+              iconCls: ic ? String(ic.className || '').slice(0, 80) : '',
+              iconLabel: ic ? String(ic.getAttribute('aria-label') || '').slice(0, 24) : '',
+              maskCls: mk ? String(mk.className || '').slice(0, 60) : '',
+              maskVisible: mk ? visOf(mk) : null,
+              maskText: mk ? String(mk.innerText || '').replace(/\\s+/g, ' ').slice(0, 30) : '',
+              iframe: ifr2 ? String(ifr2.getAttribute('src') || '').slice(0, 60) : '',
+            });
+          }
+        } catch (eTN) { taskNodes = []; }
+        if (domNodes.length || taskNodes.length) {
+          cardDom = { attach: attachCount, nodes: domNodes, taskNodes: taskNodes };
+        }
       } catch (eDom) { cardDom = null; }
       return {
         url: String(location.href).slice(0, 160),

@@ -17,7 +17,7 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+  appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -66,8 +66,51 @@ export const inject = _minimalInject
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const ENGINE = join(PLUGIN_DIR, 'engine', 'chaoxing-autolearn.js')
-const DSH_HOME = process.env.DSH_HOME || process.env.HOME || '/tmp'
+
+/**
+ * ★★ D-090（2026-12-04）：DSH home 解析 —— 不许再拿 `'/tmp'` 当兜底。
+ *
+ * 【原实现的问题（实测，不是推测）】
+ *   `process.env.DSH_HOME || process.env.HOME || '/tmp'`
+ *   Windows 上 `HOME` 通常**不存在**（本机实测为空，只有 `USERPROFILE`），于是落到 `'/tmp'`；
+ *   `join('/tmp','cx-learn')` 在 Windows 得到 `\tmp\cx-learn` —— **不带盘符的相对路径**。
+ *   后果链（全部实测过）：
+ *     1. 状态/配置/登录截图全跑到 `C:\tmp\cx-learn`，不在 `%USERPROFILE%\.dsh\cx-learn`；
+ *     2. `ops/*` 的巡检、基线采集按 `$DSH_HOME/cx-learn` 找 → 看到空目录；
+ *     3. `\tmp\...` 跟随**当前驱动器**，cwd 换到 D: 就变成 `D:\tmp\cx-learn` → 配置凭空消失；
+ *     4. fnOS 上 6 个实例靠 DSH_HOME 区分，该变量一旦缺失就共用同一目录 → cookie/日志互相覆盖。
+ *
+ * 【现在的解析顺序】
+ *   1. `CX_DSH_HOME`（本插件专用覆盖，测试与多实例隔离用）
+ *   2. `DSH_HOME`（宿主 / fnOS 生产环境，最高权威）
+ *   3. 平台默认：win32 → `%USERPROFILE%\.dsh`；其它 → `$HOME/.dsh`（与 DSH 自身一致）
+ *   4. 最后才用 `tmpdir()/.dsh`，并**明确告警**——降级可以，但不能悄悄降级
+ */
+function resolveDshHome(env) {
+  const e = env || process.env || {}
+  const explicit = String(e.CX_DSH_HOME || e.DSH_HOME || '').trim()
+  if (explicit) return explicit
+  const userHome = String(e.USERPROFILE || e.HOME || '').trim()
+  if (userHome) return join(userHome, '.dsh')
+  return join(tmpdir(), '.dsh')
+}
+
+const DSH_HOME = resolveDshHome(process.env)
+/** 这次 home 是从哪一路来的（诊断用，进 /status 与 /health）。 */
+const HOME_SOURCE = String(process.env.CX_DSH_HOME || '').trim() ? 'CX_DSH_HOME'
+  : String(process.env.DSH_HOME || '').trim() ? 'DSH_HOME'
+    : String(process.env.USERPROFILE || process.env.HOME || '').trim() ? 'user-home/.dsh'
+      : 'tmpdir/.dsh'
 const STATE = join(DSH_HOME, 'cx-learn')
+/**
+ * 旧口径（D-090 之前）算出来的状态目录 —— 只用于「把老数据搬过来」，永不写入。
+ * 注意它和 STATE 在三类环境里天然相同（DSH_HOME 已设置的 fnOS / 测试），此时不做任何事。
+ */
+const LEGACY_STATE = join(
+  String(process.env.DSH_HOME || process.env.HOME || '/tmp'),
+  'cx-learn'
+)
+
 const CFG_FILE = join(STATE, 'config.json')
 const STATE_FILE = join(STATE, 'state.json')
 const LOG_FILE = join(STATE, 'run.log')
@@ -182,6 +225,73 @@ const readJson = (p, fb) => {
 }
 const writeJson = (p, v) => { ensureDir(); writeFileSync(p, JSON.stringify(v, null, 2)) }
 const nowLog = (s) => { ensureDir(); appendFileSync(LOG_FILE, `[plugin] ${new Date().toISOString()} ${s}\n`) }
+
+/* ── ★★ D-090：旧口径状态目录的一次性搬迁（只复制，不删除） ───────────────────
+   背景见 resolveDshHome() 的注释：D-090 之前 Windows 上状态落在 `\tmp\cx-learn`。
+   直接改路径会把主人已经扫过的登录态、课程配置留在旧目录里「看起来消失」。
+   所以：**能复制就复制，绝不 rm**；复制过的文件名写进 migrated-from.json 当证据。
+   三类环境天然不会触发：DSH_HOME 已设（fnOS/CI）、CX_DSH_HOME 已设、新旧目录相同。 */
+const MIGRATE_FILES = ['config.json', 'state.json', 'session.json', 'questions.jsonl', 'ai-session.json', 'run.log']
+const MIGRATE_DIRS = ['.login', 'ai-workspace']
+
+/**
+ * 把 fromDir 里的插件状态复制到 toDir。
+ * @returns {{migrated:boolean, reason?:string, copied?:string[], error?:string}}
+ */
+function copyStateFiles(fromDir, toDir, opts) {
+  const o = opts || {}
+  const log = (p, line) => {
+    try { if (p) mkdirSync(p, { recursive: true }); if (p) appendFileSync(join(p, 'run.log'), line + '\n') } catch { /* ignore */ }
+  }
+  try {
+    if (!fromDir || !toDir) return { migrated: false, reason: 'bad-args' }
+    if (fromDir === toDir) return { migrated: false, reason: 'same-dir' }
+    if (!existsSync(fromDir)) return { migrated: false, reason: 'no-legacy' }
+    const copied = []
+    for (const f of MIGRATE_FILES) {
+      const src = join(fromDir, f)
+      if (!existsSync(src)) continue
+      const dst = join(toDir, f)
+      /* 目标已存在且比源新 → 不动它（新版已经写过了） */
+      try {
+        if (existsSync(dst) && statSync(dst).mtimeMs >= statSync(src).mtimeMs) { copied.push(f + '(skip:newer)'); continue }
+      } catch { /* ignore */ }
+      cpSync(src, dst, { force: true })
+      copied.push(f)
+    }
+    for (const d of MIGRATE_DIRS) {
+      const src = join(fromDir, d)
+      if (!existsSync(src)) continue
+      cpSync(src, join(toDir, d), { recursive: true, force: true })
+      copied.push(d + '/')
+    }
+    if (o.record !== false) {
+      writeFileSync(join(toDir, 'migrated-from.json'), JSON.stringify({
+        from: fromDir, to: toDir, at: new Date().toISOString(), copied,
+      }, null, 2))
+    }
+    log(toDir, `[plugin] ${new Date().toISOString()} D-090 状态目录搬迁（复制，未删除原文件）：${fromDir} → ${toDir} :: ${copied.join(',')}`)
+    return { migrated: copied.length > 0, copied }
+  } catch (e) {
+    return { migrated: false, reason: 'error', error: String((e && e.message) || e) }
+  }
+}
+
+/** 模块加载时执行：只在新目录还没有 config.json 时才搬（避免每次启动都覆盖）。 */
+const _legacyMigration = (() => {
+  try {
+    if (LEGACY_STATE === STATE) return { migrated: false, reason: 'same-dir' }
+    if (!existsSync(LEGACY_STATE)) return { migrated: false, reason: 'no-legacy' }
+    if (existsSync(CFG_FILE)) return { migrated: false, reason: 'target-exists' }
+    return copyStateFiles(LEGACY_STATE, STATE)
+  } catch (e) {
+    return { migrated: false, reason: 'error', error: String((e && e.message) || e) }
+  }
+})()
+
+/* D-090：把 home 解析与搬迁逻辑导出，供 scripts/d090-home-and-evidence.test.cjs 直接验证。
+   纯函数 + 显式目录参数 —— 不依赖模块加载时的环境。 */
+export { resolveDshHome, copyStateFiles, HOME_SOURCE, LEGACY_STATE }
 
 const getCfg = () => {
   const stored = readJson(CFG_FILE, {}) || {}
@@ -1208,7 +1318,7 @@ export function isWatchRun(args) {
  *   这样「本次没删掉」不再变成「下次用旧 cookie 跑」。
  */
 function purgeEphemeralProfile() {
-  const dir = join(tmpdir(), 'cx-learn-ephemeral', 'session')
+  const dir = ephemeralProfileDir()
   const marker = purgeMarkerFile()
   // 登录结果文件也一起清，避免旧的 verified 残留误导 /login-state
   try { unlinkSync(join(STATE, '.login', 'result.json')) } catch { /* ignore */ }
@@ -1239,6 +1349,19 @@ function purgeMarkerFile() {
 }
 
 /**
+ * ★ D-084（复测 §7.3）：引擎侧也会落一个标记 —— 它删的是**自己的**临时 profile，
+ * 那条路径（换账号后秒退）比宿主侧更容易撞 EPERM。两个标记都要认。
+ */
+function purgeMarkerFiles() {
+  const list = [purgeMarkerFile()]
+  try {
+    const eng = join(dirname(ENGINE), '.state', 'purge-pending.json')
+    if (eng !== list[0]) list.push(eng)
+  } catch { /* ignore */ }
+  return list
+}
+
+/**
  * ★ D-083：启动前补清上一次没删掉的临时 profile。
  *
  * 为什么放在 spawnEngine 开头而不是 stop() 里：
@@ -1248,8 +1371,10 @@ function purgeMarkerFile() {
  * @returns {{ok:boolean, hadMarker:boolean, purged:boolean, reason:string}}
  */
 function purgePendingOnStart() {
-  const marker = purgeMarkerFile()
-  if (!existsSync(marker)) return { ok: true, hadMarker: false, purged: false, reason: '' }
+  const markers = purgeMarkerFiles()
+  const present = markers.filter((m) => { try { return existsSync(m) } catch { return false } })
+  if (!present.length) return { ok: true, hadMarker: false, purged: false, reason: '' }
+  const marker = present[0]
   let info = null
   try { info = JSON.parse(readFileSync(marker, 'utf8')) } catch { info = null }
   let browserAlive = false
@@ -1259,11 +1384,11 @@ function purgePendingOnStart() {
     nowLog('purge-pending: 内核仍在运行，跳过补清')
     return { ok: true, hadMarker: true, purged: false, reason: 'browser-alive' }
   }
-  const dir = join(tmpdir(), 'cx-learn-ephemeral', 'session')
+  const dir = ephemeralProfileDir()
   try {
     rmSync(dir, { recursive: true, force: true })
-    try { unlinkSync(marker) } catch { /* ignore */ }
-    nowLog('purge-pending: 补清成功（上次在 ' + String((info && info.at) || '?') + ' 留下）: ' + dir)
+    for (const m of present) { try { unlinkSync(m) } catch { /* ignore */ } }
+    nowLog('purge-pending: 补清成功（上次在 ' + String((info && info.at) || '?') + ' 留下，来源 ' + String((info && info.from) || 'host') + '）: ' + dir)
     return { ok: true, hadMarker: true, purged: true, reason: '' }
   } catch (e) {
     nowLog('purge-pending: 补清仍失败（' + String((e && (e.code || e.message)) || e) + '），保留标记')
@@ -1406,7 +1531,7 @@ function stop() {
  */
 function killStrayBrowser() {
   if (process.platform === 'win32') return killStrayBrowserByCdp()
-  const marker = join(tmpdir(), 'cx-learn-ephemeral')
+  const marker = join(ephemeralProfileDir(), '..')
   const legacy = join(STATE, 'browser-profile')
   let out = ''
   // 依次尝试几种 ps 写法，兼容不同发行版
@@ -1680,7 +1805,11 @@ async function loginState() {
  * 登录态只活在这个目录里；看课/读课程都必须用它，不能用旧的 browser-profile。
  */
 function ephemeralProfileDir() {
-  return join(tmpdir(), 'cx-learn-ephemeral', 'session')
+  /* ★ D-116：与引擎侧同一个开关（engine/src/login/index.js 的 EPHEMERAL_ROOT）。
+     两边各写一份路径已经够危险了；再不共用一个 override，测试/沙盒就会
+     「引擎在 A 目录跑、宿主去清 B 目录」—— 那是「删错东西」的经典成因。 */
+  const root = process.env.CX_EPHEMERAL_ROOT
+  return root ? join(root, 'session') : join(tmpdir(), 'cx-learn-ephemeral', 'session')
 }
 
 /** 清掉残留的 Chrome 单实例锁（pkill 之后必然留下，不清会直接 abort）。 */
@@ -1781,6 +1910,11 @@ async function status() {
     browsers,
     engineReady: existsSync(ENGINE),
     home: STATE,
+    /* ★ D-090：home 是哪来的、旧目录搬没搬过来 —— 这次事故的根因就是
+       「路径错了但界面上一个字都看不出来」，所以把判定依据一起吐出来。 */
+    homeSource: HOME_SOURCE,
+    legacyHome: LEGACY_STATE !== STATE ? LEGACY_STATE : null,
+    migration: _legacyMigration,
     /* ★ 2026-10-30：浏览器层写进 .state/browser.json 的现状（内核 pid/端口/心跳）。
        读不到就是 null，前端显示「—」，绝不因此让 status() 失败。 */
     browser: reconcileBrowser(readBrowserState()),
@@ -1903,6 +2037,11 @@ function mergeLearnIntoState() {
     if (learn.counters) next.counters = learn.counters
     /* ★ D-083：停机位置（第几项 / 共几项 / 还剩几项 / 跑了多久），供续跑与界面提示 */
     if (learn.resume) next.resume = learn.resume
+    /* ★ D-086（B）：语义化结论（真播几节 / 平台确认几节 / 未验证几节 / 是否可疑）。
+       不放出去的话，用户看到的还是「0 错误」，等于什么都没改。 */
+    if (learn.summary) next.summary = learn.summary
+    if (learn.suspectResult) next.suspectResult = true
+    if (learn.outcomes) next.outcomes = learn.outcomes
     if (learn.updatedAt) next.learnUpdatedAt = learn.updatedAt
     writeJson(STATE_FILE, next)
   } catch { /* ignore */ }
@@ -1978,6 +2117,7 @@ function collectHealth() {
       }
     })(),
     home: STATE,
+    homeSource: HOME_SOURCE,
   }
 }
 
@@ -2191,11 +2331,26 @@ export function apply(ctx, config) {
         }
         if (path === '/start-precheck' && req.method === 'POST') {
           if (running()) return sendJson(res, 200, { ok: false, error: '已经有一轮在跑了，先停止' })
+          /* ★ D-084（复测 §7.2 / §9-5）：先做**零成本**登录态判定，再决定要不要花 90 秒跑预检。
+             复测的场景是「换账号后直接点开始」——预检在只有空 profile 时也可能给出假的 ready，
+             于是 2 秒后引擎才 FATAL LOGIN_REQUIRED。这里把「根本没有登录态」这一档
+             提前挡住，并给一句能照做的提示。 */
+          let ls = null
+          try { ls = await loginState() } catch { ls = null }
+          if (ls && (ls.state === 'idle' || ls.state === 'timeout')) {
+            return sendJson(res, 200, {
+              ok: false,
+              needLogin: true,
+              loginState: ls.state,
+              error: '当前没有有效登录态（' + (ls.hint || ls.state) + '）—— 请先到「登录」标签扫码，登录成功后再点开始',
+            })
+          }
           const pre = await precheckLogin()
           if (!pre.ready) {
             return sendJson(res, 200, {
               ok: false,
               needLogin: true,
+              loginState: ls && ls.state,
               error: (pre.error || '登录态已失效') + ' —— 请先点「开始登录」扫码，再开始看课',
               url: pre.url,
             })

@@ -359,10 +359,26 @@ async function waitForLoginByUrl(deps) {
           logger.log('LOGIN', 'INFO', '★ 服务端确认登录（getauthstatus status:true），主动导航到个人空间', {
             mes: st.mes, uuid: creds.uuid.slice(0, 10),
           });
-          try {
-            await adapter.navigate(String((cfg && cfg.login && cfg.login.homeUrl) || 'https://i.chaoxing.com/'));
-          } catch (e) {
-            logger.log('LOGIN', 'WARN', '导航到个人空间失败，等下一轮', { err: String((e && e.message) || e).slice(0, 100) });
+          /* ★★ D-113：一次导航失败 ≠ 没登录。
+             2026-12-04 真机：扫码确认后服务端已 status:true，程序主动导航 i.chaoxing.com
+             收到 net::ERR_HTTP_RESPONSE_CODE_FAILURE（那一次是 HTTP 500），浏览器落在
+             chrome-error://chromewebdata/。原实现只 WARN 一句就等下一轮 ——
+             可**错误页上没有二维码可读**，readQrCredentials 拿不到 uuid，从此不会再探一次，
+             只能干等 100 秒的换码兜底，把用户刚拿到的登录态白扔一次。
+             现在：导航给它两次机会（隔 1.5 秒），仍失败就把页面**救回登录页**，
+             让循环继续而不是把标签页留在死页上。 */
+          const homeUrl = String((cfg && cfg.login && cfg.login.homeUrl) || 'https://i.chaoxing.com/');
+          let navErr = '';
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            try {
+              await adapter.navigate(homeUrl);
+              navErr = '';
+              break;
+            } catch (e) {
+              navErr = String((e && e.message) || e).slice(0, 100);
+              logger.log('LOGIN', 'WARN', '导航到个人空间失败', { attempt, err: navErr });
+              if (attempt < 2) await sleep(1500);
+            }
           }
           await sleep(2500);
           const after = await safeCurrentUrl(adapter, 6000);
@@ -370,6 +386,25 @@ async function waitForLoginByUrl(deps) {
             await safeShot(adapter, shotPath);
             logger.log('LOGIN', 'INFO', '★ 登录成功（我主动导航后已离开登录域）', { url: String(after).slice(0, 140) });
             return { ok: true, already: false, url: String(after), by: 'authstatus', screenshot: shotPath };
+          }
+          /* 页面既不在登录域、也不是已登录域 → 多半是错误页/空白页（chrome-error / about:blank）。
+             此时**必须救回登录页**：否则页面上没有 uuid 可读，后续探活全部失效。
+             这一步不做判定，只负责让循环活着 —— 判定仍然只认「URL 是否离开登录域」。 */
+          if (!stillOnLogin(after)) {
+            logger.log('LOGIN', 'WARN', '确认登录后落地页不可用（错误页/空白），救回登录页继续等', {
+              url: String(after).slice(0, 100), navErr,
+            });
+            try {
+              await adapter.navigate(loginUrl());
+              await sleep(1200);
+              lastRefreshAt = Date.now();   /* 新码刚开，别立刻又触发换码 */
+              lastShotAt = 0;
+            } catch (e2) {
+              logger.log('LOGIN', 'WARN', '救回登录页失败（等下一轮换码兜底）', {
+                err: String((e2 && e2.message) || e2).slice(0, 100),
+              });
+            }
+            continue;
           }
           logger.log('LOGIN', 'INFO', '已按 status:true 导航，但还在登录域，等下一轮确认', {
             url: String(after).slice(0, 120),
@@ -391,14 +426,46 @@ async function waitForLoginByUrl(deps) {
          和一个「重新获取」按钮。页面自己**不会**自动换 —— 实测用户扫到的是
          一张失效的图，而程序还在傻等，最后超时。
        判据用「页面上有没有失效字样」，这是用户能直接看到的事实，
-       比接口返回的 type 更可靠（type 语义已经被证明不可信）。 */
+       比接口返回的 type 更可靠（type 语义已经被证明不可信）。
+       ★★ 2026-12-03 真机事故（D-087）：新布局**根本不显示**「二维码已失效」字样。
+          连续 5 次换码全部失败（"未找到失效遮罩或刷新入口"），屏幕上一直是废码，
+          主人扫了两次都说"已扫描"，程序仍然等到 600 秒超时。
+          结论：不能把换码建立在文案上。改为**时间驱动 + 整页重载**：
+          到点就重新打开登录页（新 uuid），DOM 上有没有失效字样都照换不误。 */
     const needRefresh = Date.now() - lastRefreshAt >= refreshEveryMs
       || consumeRefreshRequest(deps.flagFile);
     if (needRefresh) {
       lastRefreshAt = Date.now();
       refreshCount += 1;
-      const r = await refreshQrOnPage(adapter, logger, refreshCount);
-      logger.log('LOGIN', 'INFO', r.ok ? '已点击「重新获取」换新码' : '换码未成功', {
+      let r = await refreshQrOnPage(adapter, logger, refreshCount);
+      /* ★ 兜底（D-087）：DOM 换码失败 → 整页重载，必然拿到新 uuid。
+         这一步不依赖任何页面文案，是「时间到期就换」的硬保证。 */
+      if (!r.ok && typeof deps.reloadLoginPage === 'function') {
+        logger.log('LOGIN', 'WARN', '页内换码失败，改为整页重载登录页（D-087）', {
+          attempt: refreshCount, detail: r.detail || '',
+        });
+        /* ★★ 2026-12-03（写测试时抓到）：withTimeout 返回的是 {ok, value} **包装**。
+           第一版直接写 rr.ok / rr.qrBornAt，于是：
+             · rr.ok 为 true 只代表「没超时」，重载本身失败也算成功；
+             · rr.qrBornAt 永远是 undefined，校准那行从来没生效过。
+           必须先解包再判断，否则「兜底」两个好处一个都拿不到。 */
+        const wrapped = await withTimeout((async () => deps.reloadLoginPage())(), 30000, 'reload-login-page')
+          .catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
+        const rr = (wrapped && wrapped.value !== undefined && wrapped.ok === true) ? wrapped.value : wrapped;
+        if (rr && rr.ok) {
+          r = { ok: true, detail: 'reloaded:' + (rr.qrUuid || '').slice(0, 8) };
+          /* ★★ 计时起点必须是**新码出生**的时刻，不是「我们决定重载」的时刻。
+             差值就是重载耗时（导航 + 切扫码模式 + 截图，实测 2~4 秒）。
+             不校准的后果：二维码只剩 120s−3s 寿命，而我们要等满 refreshEveryMs 才换，
+             等于每轮都晚 3 秒换码 —— 到点前那几秒用户扫到的是刚死的码。
+             （第一版这两行的差值只有几毫秒，是因为 lastRefreshAt 在分支入口就赋值了，
+               变异 M58 删掉它也照样绿 —— 那版校准是装样子的，这里改成真生效。） */
+          if (Number(rr.qrBornAt) > 0) lastRefreshAt = Number(rr.qrBornAt);
+        } else {
+          r = { ok: false, detail: 'reload-failed:' + ((rr && rr.detail) || '') };
+        }
+      }
+      logger.log('LOGIN', 'INFO', r.ok ? '已换新码' : '换码未成功', {
         attempt: refreshCount, detail: r.detail || '',
       });
       lastShotAt = 0;  /* 换码后立刻重拍，别让用户看到旧的 */

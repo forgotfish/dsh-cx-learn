@@ -74,6 +74,15 @@ function scopeTasksToSection(tasks, currentChapterId) {
  */
 /** 目标类任务点（默认 video+audio，保持历史行为）。可配置，为接入答题预留。 */
 const DEFAULT_TARGET_KINDS = Object.freeze(['video', 'audio']);
+/* ★ D-088：「本节算不算完成」要看的任务点类型 —— 这些都有自动完成路径。
+   刻意不含 quiz / discussion / unknown：它们要么另有流程，要么判不了，
+   放进来只会造出 D-074 那种「永远差一个」的死循环。 */
+const AUTO_KINDS = Object.freeze(['video', 'audio', 'live', 'ppt', 'book', 'document']);
+function uniq(list) {
+  const out = [];
+  for (const x of Array.isArray(list) ? list : []) if (out.indexOf(x) < 0) out.push(x);
+  return out;
+}
 function normalizeKinds(kinds) {
   const src = Array.isArray(kinds) ? kinds : DEFAULT_TARGET_KINDS;
   const out = [];
@@ -87,6 +96,47 @@ function isTargetKind(task, kinds) {
   return kinds.indexOf(String((task && task.kind) || '')) >= 0;
 }
 
+/**
+ * ★ D-085：页内「已标绿」的反证检查 —— 绿标能不能被推翻。
+ *
+ * 【为什么需要】
+ *   2026-12-02 真机（政治课 265696927）事故：2.1~6.5 共 22 节，平台目录用橙色「1」
+ *   明说本节还有未完成任务点，页内任务点却带着 ans-job-finished；而每次进节时
+ *   视频进度只有 0.3%~12%。旧实现只看类名 → 22 节一节没播，还报「0 错误」。
+ *
+ * 【判据（三条同时成立才否决，宁可少否决也不要误伤）】
+ *   1. 目录明确说本节还有未完成任务点（tocItem.unfinish > 0）；
+ *      —— 目录没给数（-1/缺失）时不猜，保持旧行为。
+ *   2. 能读到当前节的播放器（video.found），且它没播完（ended !== true）；
+ *      —— 读不到播放器就没有反证能力，不否决。
+ *   3. 视频进度停在「绝不可能算看过」的低位（默认 < 30%）；
+ *      —— 这一条是为 D-073 让路：那个案例进节就到 85.9%，是真看过的，
+ *         再推着播到 98.5% 是白播 7 分 19 秒，绝不能再犯。
+ *
+ * 也就是说：只有当「目录说没完成 + 播放器说没播完 + 进度低得离谱」三者同时成立，
+ * 才认定绿标是错的（残留/错位/平台提前标绿），返回否决信息；否则返回 null。
+ *
+ * @param {object} o isVideoTaskDone 的入参（含 tocItem / video / greenVetoMinProgress）
+ * @returns {null|{unfinish:number, progress:number, need:number}}
+ */
+function pageGreenVetoed(o) {
+  const item = o && o.tocItem ? o.tocItem : null;
+  const unfinish = item && typeof item.unfinish === 'number' ? item.unfinish : -1;
+  if (!(unfinish > 0)) return null;                       /* 目录没说是未完成 → 不否决 */
+
+  const v = o.video || null;
+  if (!v || v.found !== true) return null;                /* 读不到播放器 → 无能力反证 */
+  if (v.ended === true) return null;                      /* 真播完了 → 绿标可信 */
+
+  const need = Number.isFinite(o.progressDoneRatio) ? Number(o.progressDoneRatio) : 98.5;
+  const floor = Number.isFinite(o.greenVetoMinProgress) ? Number(o.greenVetoMinProgress) : 30;
+  const p = Number(v.progress) || 0;
+  if (p >= need) return null;                             /* 已到判定线 → 绿标可信 */
+  if (p >= floor) return null;                            /* 中途进度 → 按 D-073 放行，不白播 */
+
+  return { unfinish: unfinish, progress: p, need: need };
+}
+
 function isVideoTaskDone(input) {
   const o = input || {};
   const { scoped, stale } = scopeTasksToSection(o.tasks, o.currentChapterId);
@@ -94,21 +144,91 @@ function isVideoTaskDone(input) {
   /* 有带 knowledgeid 的任务点但都不是当前节的 ⇒ 明确不可用，不许用 */
   if (stale) return { done: false, by: 'inventory-from-other-section' };
 
-  /* ① 页面层面：所有「目标类」任务点都 finished（默认 video+audio，可配置） */
-  const kinds = normalizeKinds(o.targetKinds);
-  const media = scoped.filter((t) => t && isTargetKind(t, kinds));
-  if (media.length && media.every((t) => t.finished === true)) {
-    return { done: true, by: 'page-video-task-finished', count: media.length };
-  }
-
-  /* ② 目录层面：只认确定的 0。
-     ⚠️ 绝不用 unfinish < taskTotal 这类猜法（见文件头「明令禁止」）。 */
+  /* ① 平台索引层面：目录明确说「本节待办为 0」—— 这是**服务端算过**的口径，
+     比前端类名可信（D-086 A：tier 2 > tier 1）。所以先问它，别让 DOM 抢功。 */
   const item = o.tocItem || null;
   if (item && typeof item.unfinish === 'number' && item.unfinish === 0) {
     return { done: true, by: 'toc-unfinish-zero', unfinish: 0, count: 0 };
   }
 
+  /* ② 页面层面：所有「目标类」任务点都 finished（默认 video+audio，可配置）
+     ★ D-085（真机实证，2026-12-02 政治课 265696927）：这一条**必须带上反证检查**。
+       实测事故：2.1~6.5 共 22 节，目录（平台自己的账本，橙色「1」）说本节还有未完成
+       任务点，页内任务点却带着 ans-job-finished；而每次进节视频进度只有 0.3%~12%。
+       旧实现只看类名就返回 done=true → 整门课一节没播、还报「22 节全跳过、0 错误」。
+       这种静默空跑比报错危险得多，所以：**页内绿标必须能被目录反证否决**。 */
+  const kinds = normalizeKinds(o.targetKinds);
+  const media = scoped.filter((t) => t && isTargetKind(t, kinds));
+  if (media.length && media.every((t) => t.finished === true)) {
+    const veto = pageGreenVetoed(o);
+    if (veto) {
+      return {
+        done: false,
+        by: 'page-done-vetoed-by-toc',
+        vetoedBy: 'page-video-task-finished',
+        count: media.length,
+        unfinish: veto.unfinish,
+        progress: veto.progress,
+        needProgress: veto.need,
+      };
+    }
+    return { done: true, by: 'page-video-task-finished', count: media.length };
+  }
+
   return { done: false, by: 'nothing' };
+}
+
+/**
+ * ★★ D-088：「本节能不能算过」—— 和「视频要不要继续播」是两个问题。
+ *
+ * 【为什么必须拆开（2026-12-03 真机 + 一轮测试撞红之后想明白的）】
+ *   现场：某节 2 个任务点 —— 视频带 ans-job-finished（做完了）、PPT 没带（没做）、
+ *   平台账本 jobUnfinishCount=1。旧逻辑只看视频，于是「视频绿了就当整节完成」，
+ *   把没做的 PPT 一起跳过去了 —— 这就是用户反复指出的那个真问题。
+ *
+ *   但我第一版把「整节完成」塞进了 isVideoTaskDone，后果是：
+ *   视频明明真看完了（D-073 那个进节就 85.9% 的案例），只因为同节还有个没做的文档，
+ *   就被判成「视频没完成」→ 会被推着重播一遍。那是把 D-073 的事故重新犯一次。
+ *
+ *   所以两个问题各自一个函数，谁也别替谁下结论：
+ *     isVideoTaskDone  → 决定「还要不要继续播媒体」
+ *     sectionTaskDone  → 决定「能不能切下一节」
+ *
+ * 【口径】
+ *   - 只看可自动完成的类型（AUTO_KINDS）；quiz/discussion/unknown 不算进来，
+ *     否则「视频做完 + 测验没做」会永远判不完成 —— 那就是 D-074 的死循环。
+ *   - 必须有任务点数据；读不到时 ok:false，**不猜**（宁可多等一轮，也不要瞎跳）。
+ *
+ * @param {Array}  tasks            任务点清单（探针逐帧汇总）
+ * @param {string} currentChapterId 当前节 chapterId
+ * @returns {{ok:boolean, done:boolean, total?:number, finishedCount?:number,
+ *            pendingKinds?:string[], pendingObjectIds?:string[], by:string}}
+ */
+function sectionTaskDone(tasks, currentChapterId) {
+  const { scoped, stale } = scopeTasksToSection(tasks, currentChapterId);
+  if (stale) return { ok: false, done: false, by: 'inventory-from-other-section' };
+
+  const auto = scoped.filter((t) => t && AUTO_KINDS.indexOf(String(t.kind || '')) >= 0);
+  if (!auto.length) return { ok: false, done: false, by: 'no-taskpoints' };
+
+  /* ★ D-091：把「本节有哪些 AUTO_KINDS 任务点」一起交出去。
+     调用方（machine._countSectionOutcome）需要它来分辨「本节有没有媒体」——
+     纯文档节的完成证据与「视频被提前标绿」是两回事，不能共用同一档可信度。 */
+  const kinds = uniq(auto.map((t) => String(t.kind || 'unknown')));
+  const pending = auto.filter((t) => t.finished !== true);
+  if (!pending.length) {
+    return { ok: true, done: true, by: 'all-taskpoints-finished', total: auto.length, finishedCount: auto.length, kinds, pendingKinds: [] };
+  }
+  return {
+    ok: true,
+    done: false,
+    by: 'taskpoint-unfinished',
+    total: auto.length,
+    finishedCount: auto.length - pending.length,
+    kinds,
+    pendingKinds: uniq(pending.map((t) => String(t.kind || 'unknown'))),
+    pendingObjectIds: pending.map((t) => String(t.objectid || '')).filter(Boolean).slice(0, 8),
+  };
 }
 
 /**
@@ -290,12 +410,15 @@ function areTargetTasksDone(tasks, chapterId, targetKinds) {
 
 module.exports = {
   DEFAULT_TARGET_KINDS,
+  AUTO_KINDS,
   normalizeKinds,
   isTargetKind,
   areTargetTasksDone,
   knowledgeIdOf,
   scopeTasksToSection,
   isVideoTaskDone,
+  /* ★ D-088：「整节是否算过」独立成一个判据，不塞进 isVideoTaskDone。 */
+  sectionTaskDone,
   pendingSectionVideos,
   sectionVideosDone,
   isSectionDone,

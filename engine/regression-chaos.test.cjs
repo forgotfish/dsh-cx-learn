@@ -84,18 +84,39 @@ const V = (oid) => ({ frameId: 'vf' + oid.slice(0, 4), frameUrl: FRAME_URL, src:
   {
     const at = MACHINE_SRC.indexOf('async advanceSection(');
     ok(at > 0, '★ 能定位到 advanceSection（offset=' + at + '）');
-    const body = at > 0 ? MACHINE_SRC.slice(at, at + 6000) : '';
-    ok(/this\._attemptedVideoIds\s*=\s*new\s+Set\(\)/.test(body),
-      '★ advanceSection 内 _attemptedVideoIds = new Set()');
-    ok(/this\._startedVideoIds\s*=\s*new\s+Set\(\)/.test(body),
-      '★ advanceSection 内 _startedVideoIds = new Set()');
-    ok(/this\._unstartableVideoIds\s*=\s*new\s+Map\(\)/.test(body),
-      '★ advanceSection 内 _unstartableVideoIds = new Map()');
-    /* 三处必须在同一个「换节账本重置」块里，且都出现在 clickFound 成功之后，
+    /* ★ D-115：这里原来是 `slice(at, at + 6000)` —— 一个**魔法数字窗口**。
+       12-05 在 advanceSection 开头加了 D-115 的收尾闸门（+约 1.8KB）之后，
+       `this.sec = createSectionState()` 被挤出了窗口 → reset@-1，测试当场红。
+       红得对（它确实没找到），但**红的原因是窗口，不是代码**：
+       这种断言会在「函数变长」时无缘无故变红，久而久之就没人敢改这个函数了。
+       现在按**函数边界**取：从函数头到下一个 2 空格缩进的方法定义为止。
+       （同级的内部语句缩进 ≥4，不会误切；对象字面量的键也不会出现在 2 空格处。） */
+    const after = MACHINE_SRC.slice(at + 'async advanceSection('.length);
+    const nextMethod = after.search(/\n {2}(?:async\s+)?[_a-zA-Z][\w$]*\s*\(/);
+    const body = at > 0 ? (nextMethod > 0 ? after.slice(0, nextMethod) : after) : '';
+    ok(body.length > 1000, '★ 取到了 advanceSection 的函数体（' + body.length + ' 字符）',
+      body.length);
+    /* ★ D-109：清零方式从「三行手写 new Set/Map」改成「整体替换本节状态对象」。
+       这里要守的不变式没变（换节必须清账本），变的只是实现形态。
+       所以断言改成两层：
+         (a) 换节处确实调用了 createSectionState()（原子替换）；
+         (b) 三本账确实定义在 SECTION_STATE 里（因此必然被替换掉的）。
+       只断言 (a) 不够 —— 有人可以把字段从 SECTION_STATE 里摘掉而 (a) 仍成立。 */
+    ok(/this\.sec\s*=\s*createSectionState\(\);/.test(body),
+      '★★ advanceSection 内整体替换本节状态（D-109）');
+    const spec = MACHINE_SRC.match(/const SECTION_STATE = \{([\s\S]*?)\n\};/);
+    const specBody = spec ? spec[1] : '';
+    ok(/attemptedVideoIds:\s*\(\)\s*=>\s*new Set\(\)/.test(specBody),
+      '★★ _attemptedVideoIds 在 SECTION_STATE 里（换节必清）');
+    ok(/startedVideoIds:\s*\(\)\s*=>\s*new Set\(\)/.test(specBody),
+      '★★ _startedVideoIds 在 SECTION_STATE 里（换节必清）');
+    ok(/unstartableVideoIds:\s*\(\)\s*=>\s*new Map\(\)/.test(specBody),
+      '★★ _unstartableVideoIds 在 SECTION_STATE 里（换节必清）');
+    /* 顺序不变式：必须出现在 clickFound 成功之后，
        否则就是「点了不过去也把账本清了」→ 本节剩余候选被当成看过。 */
-    const iClick = body.indexOf("this.clickFound(");
-    const iAtt = body.indexOf('this._attemptedVideoIds = new Set()');
-    ok(iClick > 0 && iAtt > iClick, '★ 清零发生在目录点击成功之后（click@' + iClick + ' < reset@' + iAtt + '）');
+    const iClick = body.indexOf('this.clickFound(');
+    const iReset = body.indexOf('this.sec = createSectionState();');
+    ok(iClick > 0 && iReset > iClick, '★ 清零发生在目录点击成功之后（click@' + iClick + ' < reset@' + iReset + '）');
   }
 
   /* ================================================================

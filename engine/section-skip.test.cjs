@@ -173,7 +173,16 @@ console.log('== 2. 遗留弹题不得拦下「已完成」的小节 ==');
       tasks: [{ kind: 'video', finished: true, label: '任务点已完成', frameUrl: 'https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?courseid=2&knowledgeid=143114597' }]
     };
     let advanced = 0;
-    m.advanceSection = async () => { advanced += 1; m.stop('all_done_or_no_target'); return { progress: true, outcome: 'ALL_DONE' }; };
+/* ★ D-110：记账已收口到 advanceSection 内部。原来这里整个桩掉它，
+     等于把记账一起桩掉了，于是"计数 +1"这类断言测的是桩、不是产品。
+     改成透传包装：真实记账照旧发生，只把点击/等页桩掉不真导航。 */
+  const __realAdvance = m.advanceSection.bind(m);
+  m.advanceSection = async (st2, outcome) => {
+    advanced += 1; m.stop('all_done_or_no_target');
+    return __realAdvance(st2, outcome);
+  };
+  m.clickFound = async () => ({ ok: true, note: 'fake' });
+  m.waitLoad = async () => true;
     m.gatherState = async () => liveState();
     const r = await m.tick();
     ok(advanced === 1, '★ 进入已看完的小节 → 直接 advanceSection（不再处理遗留弹题）', 'advanced=' + advanced);

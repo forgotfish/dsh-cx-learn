@@ -562,6 +562,29 @@ console.log('== 12. 答题圆点：chapterQuiz=skip 时不许绿（假绿灯）=
   ok(cSub === '#16a34a', '★ AI 开 + submit → 绿（实际 ' + cSub + '）');
 }
 
+/* ---- 13. ★ D-086（B）：上轮结论必须出现在界面上，可疑轮次必须显眼 ---- */
+console.log('== 13. 语义化结论：可疑轮次不许显示得像成功 ==');
+{
+  const st = (summary, extra) => Object.assign({}, stFull, { state: Object.assign({}, stFull.state, { summary }, extra || {}) });
+  const pageText = (page) => textOf(page);
+
+  /* 修好之前的真机形状：22 节全跳过、0 真播 → 必须出现「未验证」并要求核对 */
+  const bad = pageText(loadPanel({ 0: st({ total: 22, played: 0, platformConfirmed: 0, skippedUnsupported: 0, unverified: 22, suspect: true }) }));
+  ok(/未验证 22 节/.test(bad), '★ 可疑轮次要显示「未验证 22 节」');
+  ok(/真播完成 0 节/.test(bad), '显示真播 0 节');
+  ok(/核对课程目录/.test(bad), '★ 必须提示核对课程目录（直说没刷成）');
+
+  /* 正常轮次：不该出现「核对课程目录」这类告警 */
+  const good = pageText(loadPanel({ 0: st({ total: 3, played: 2, platformConfirmed: 1, skippedUnsupported: 0, unverified: 0, suspect: false }) }));
+  ok(/真播完成 2 节/.test(good), '正常轮次显示真播 2 节');
+  ok(!/核对课程目录/.test(good), '正常轮次不许出现「核对课程目录」的告警');
+  ok(!/未验证/.test(good), '正常轮次不显示未验证');
+
+  /* 没有 summary（引擎是旧版）→ 不炸、不瞎显示 */
+  const none = pageText(loadPanel({ 0: stFull }));
+  ok(!/上轮结论/.test(none), '没有 summary 时不显示结论行（向后兼容）');
+}
+
 finish();
 
 function finish() {

@@ -54,9 +54,23 @@ const ADAPTER_METHODS = {
   getText: 'async (frameId, expression?) => string　取文本',
 
   /* —— 交互（模拟真实输入，禁止直接改 DOM）—— */
-  click: 'async (frameId, kind, arg) => {ok, mode, note?}　真实鼠标事件点击',
-  jsClick: 'async (frameId, kind, arg) => {ok, reason?}　JS click（兜底）',
+  /* ★ D-103：这里原来写的是 `click(frameId, kind, arg)` —— **和实现对不上**。
+     真实实现（cdp.js:1231）是 `click(frameId, rect)`：
+     业务层先用 `__cx.find(kind, arg)` 拿到 rect，再让浏览器点在 rect 上。
+     契约写错的代价：新写适配器的人会按契约传 kind/arg，然后点击行为诡异地"成功但不生效"。
+     签名漂移是最难查的一类契约问题，因为它不报错，只是点错地方。
+     谁要改这里，先去 cdp.js 看真函数签名，别照着文档想当然。 */
+  click: 'async (frameId, rect: {x,y,w,h}) => {ok, mode?, note?}　在 rect 中心发真实鼠标事件',
+  jsClick: 'async (frameId, kind, arg) => {ok, reason?}　JS click（兜底，videoToggle 禁用）',
   typeInto: 'async (frameId, kind, arg, text) => {ok, reason?}　输入文本',
+
+  /* —— 多标签页（直播必须，D-026/D-027）—— */
+  /* ★ D-103：这四项原来**根本不在契约里**，但 handleLiveTask 在用。
+     缺了它们的后果不是编译错，而是「契约自检通过、运行到直播才炸」。 */
+  openTarget: 'async (url) => {id, webSocketDebuggerUrl?, url?}　新开标签页并返回 targetId',
+  closeTarget: 'async (targetId) => void　关闭指定标签页（幂等，关不掉也不抛）',
+  attachTarget: 'async (targetId) => any　把 CDP 会话切到该标签页',
+  getTargetId: '() => string|null　当前附着的 targetId',
 
   /* —— 取证 —— */
   screenshot: 'async (filePath) => string(base64)　全页截图',
@@ -115,14 +129,38 @@ const FILES = {
 
 /**
  * 校验一个 adapter 实例是否完整实现了契约。
+ *
+ * ★ D-103：**默认抛错**。
+ *   原实现只 return `{ok:false, missing}` 并 `console.error` 一句 —— 而两个调用点
+ *   （run.js / login/index.js）都写成 `try { assertAdapter(...) } catch (_) {}`：
+ *   于是「契约不完整」这件事在启动时被**安静吞掉**，真正炸的地方变成
+ *   二十分钟后某一行 `this.adapter.openTarget is not a function`，
+ *   栈里看不出是契约问题。这类「启动自检不响」比没有自检更坏：
+ *   它让人以为已经查过了。
+ *
+ *   现在：缺方法 → throw（带 code/missing，谁都能精确识别）。
+ *   需要「只报不抛」的调用方显式传 `{throwIt:false}`，而不是靠 catch 吞。
+ *
  * @param {object} adapter
  * @param {string} [who]  谁在校验（只用于报错信息）
+ * @param {{throwIt?: boolean}} [opts]  默认 throwIt = true
  * @returns {{ok: boolean, missing: string[]}}
  */
-function assertAdapter(adapter, who) {
+function assertAdapter(adapter, who, opts) {
+  const o = opts || {};
+  const throwIt = o.throwIt !== false;
   const missing = [];
   if (!adapter || typeof adapter !== 'object') {
-    return { ok: false, missing: Object.keys(ADAPTER_METHODS) };
+    const all = Object.keys(ADAPTER_METHODS);
+    if (throwIt) {
+      const err = new Error(
+        (who ? who + '：' : '') + 'adapter 不是对象，契约方法一个都没有实现'
+      );
+      err.code = 'ADAPTER_CONTRACT_VIOLATION';
+      err.missing = all;
+      throw err;
+    }
+    return { ok: false, missing: all };
   }
   for (const name of Object.keys(ADAPTER_METHODS)) {
     if (typeof adapter[name] !== 'function') missing.push(name);
@@ -136,7 +174,7 @@ function assertAdapter(adapter, who) {
     );
     err.code = 'ADAPTER_CONTRACT_VIOLATION';
     err.missing = missing;
-    /* 不直接 throw，让调用方决定是致命还是告警；但一定要让 main 看到 */
+    if (throwIt) throw err;
     if (typeof console !== 'undefined' && console.error) console.error(String(err.message));
   }
   return { ok: missing.length === 0, missing };

@@ -208,7 +208,16 @@ async function main() {
     };
     const m = new E.LearnMachine(adapter, cfg);
     m.gatherState = async () => fx.st;
-    m.advanceSection = async () => { adv.n += 1; return { progress: true, outcome: 'SECTION_ADVANCED' }; };
+/* ★ D-110：记账已收口到 advanceSection 内部。原来这里整个桩掉它，
+     等于把记账一起桩掉了，于是"计数 +1"这类断言测的是桩、不是产品。
+     改成透传包装：真实记账照旧发生，只把点击/等页桩掉不真导航。 */
+  const __realAdvance = m.advanceSection.bind(m);
+  m.advanceSection = async (st2, outcome) => {
+    adv.n += 1;
+    return __realAdvance(st2, outcome);
+  };
+  m.clickFound = async () => ({ ok: true, note: 'fake' });
+  m.waitLoad = async () => true;
     m._cardCollect = fx.cardCollect;
     m._cardScan = fx.cardScan;
     m._lastInventory = fx.inventory;

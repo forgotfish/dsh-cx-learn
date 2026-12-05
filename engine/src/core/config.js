@@ -107,6 +107,10 @@ const CONFIG = {
   safety: {
     maxConsecutiveFailures: 3,        // 连续 N 次无法识别/关键失败 → 停止并输出诊断
     maxVideoConfirmTicks: 1200,       // 多视频节「已起播、等平台记账」的等待上限（D-056，防无限空等）
+    /* ★ D-099：所有 `waiting:true` 的「有意等待」（等渲染稳定 / 等平台记账 / 节流窗口）
+       共用这个上限。它不清零 failures，所以真失败照样会被 maxConsecutiveFailures 收口；
+       它的作用只是防止「平台永不记账 → 无限空等」。 */
+    maxWaitTicks: 900,
     maxLoadRetries: 6,                // 切节后等待新页面加载的探测次数
     maxNoVideoWaitTicks: 4,           // 新节迟迟无视频的等待轮数，超过按非视频任务点跳过
     maxRuntimeMs: 12 * 60 * 60 * 1000, // 单次运行时长兜底（12 小时，覆盖看完一整门课）
@@ -145,6 +149,13 @@ const CONFIG = {
        记为「已知不支持」并放行（不再让并集永久 fail-closed）。
        比 cardDetectTimeoutMs(15s) 短，避免空等。 */
     cardNoTargetSettleMs: 4000,
+    /* ★ D-096：文档类任务点（PDF/PPT/书籍）的尝试次数与节流间隔。
+       这两个值以前只写在 machine.js 里（`|| 5` / `|| 12000`），**CONFIG 里根本没有**，
+       于是：填错不会报错、界面上改不到、validateConfig 也查不出来。
+       gap 必须 > 平台记账延迟（实测滚到底后约 2s 变绿），所以默认 12s 是保守值；
+       想让它更激进要自己承担「点了没生效就重点」的代价。 */
+    docTaskMaxTries: 5,
+    docTaskRetryGapMs: 12000,
     /* ★ D-074：本节「结不了论」的等待上限（毫秒）。
        复测 1.5：末卡（教学课件）0 个任务点 → doneNow 永远 false → 并集永远轮不到
        → 每拍都落进「没有目标视频」分支，1240 条 / 6 分 50 秒，只能等 12 小时兜底。
@@ -166,6 +177,13 @@ const CONFIG = {
        默认 ['video','audio'] —— **保持历史行为**（既有的 sectionVideosDone 就是只认 video/audio）。
        接答题后可在这里改成 ['video','quiz']，判据与连播/切节会自动跟随。 */
     targetKinds: ['video', 'audio'],
+    /* ★ D-085：页内绿标的「反证门槛」。
+       当①任务点带 ans-job-finished、②目录却说本节还有未完成任务（unfinish>0）、
+       ③播放器进度低于本值时，判定绿标为假绿，不跳过、继续播。
+       0-30 之间取值，默认 30：既能拦住这次的 0.3%~12%，又不会误伤 D-073
+       那个「进节就 85.9%」的真·已看完案例（再推着播白搭 7 分 19 秒）。
+       设成 0 等于关闭否决（退回 v0.3.14 行为）。 */
+    greenVetoMinProgress: 30,
     /* 出问题（播完但超星不记账）时：暂停视频并保存快照（json + png）。
        stopOnSnapshot=true 则第一次就停，用于取证；默认 false，仍允许重试。 */
     snapshotOnProblem: true,
@@ -213,7 +231,10 @@ const CONFIG = {
 
   /* AI 答题策略（契约 docs/AI-ANSWER-FRAMEWORK.md §3）：默认关、默认只观察不点选。
      三级开关逐级放开：enabled=false（完全不调模型）→ enabled=true,dryRun=true
-     （调模型算答案写审计，但点选仍走原盲试）→ enabled=true,dryRun=false（按 AI 点选）。 */
+     （调模型算答案并写审计，**记分页一个选项都不点、不保存、不提交**）
+     → enabled=true,dryRun=false（按 AI 点选）。
+     ★ D-100：dryRun 原来只写进日志、不拦点击（还会退化成「盲点第一个」），
+       现已在 machine 里真正落实；非记分的随堂弹层不在其内（不点会挡住播放）。 */
   ai: {
     enabled: false,        // 总开关，默认关
     dryRun: true,          // 默认「只判定不点选」，先看准确率
@@ -284,6 +305,14 @@ function validateConfig(cfg) {
   }
   if (!(cfg.video.progressDoneRatio >= 90 && cfg.video.progressDoneRatio <= 100)) errs.push('video.progressDoneRatio 应在 90-100 之间');
   if (!(cfg.video.playbackRate >= 0.25 && cfg.video.playbackRate <= 4)) errs.push('video.playbackRate 应在 0.25-4 之间（默认 1）');
+  if (!(cfg.safety.greenVetoMinProgress >= 0 && cfg.safety.greenVetoMinProgress <= 30)) errs.push('safety.greenVetoMinProgress 应在 0-30 之间（0 = 关闭假绿否决）');
+  /* ★ D-096：这两个值原来只活在 machine.js 的 `|| 默认值` 里，填错静默回退。
+     现在声明进 CONFIG，并在这里校验 —— 填错了要立刻报，不许悄悄用默认值。 */
+  if (!(Number(cfg.safety.docTaskMaxTries) >= 1 && Number(cfg.safety.docTaskMaxTries) <= 20)) errs.push('safety.docTaskMaxTries 应在 1-20 之间');
+  if (!(Number(cfg.safety.docTaskRetryGapMs) >= 1000 && Number(cfg.safety.docTaskRetryGapMs) <= 600000)) errs.push('safety.docTaskRetryGapMs 应在 1000-600000 毫秒之间（小于平台记账延迟会白点）');
+  /* ★ D-099：等待上限必须可校验 —— 配成 0 或负数会让「有意等待」立刻判超时，
+     配得过大（>20 万拍）则等于没有上限，防呆名存实亡。 */
+  if (!(Number(cfg.safety.maxWaitTicks) >= 10 && Number(cfg.safety.maxWaitTicks) <= 200000)) errs.push('safety.maxWaitTicks 应在 10-200000 之间（太小会误杀正常等待，太大等于没有上限）');
   if (errs.length) throw new FatalStop('CONFIG_INVALID', errs.join('; '));
 }
 

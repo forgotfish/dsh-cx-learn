@@ -727,16 +727,24 @@ function createCdpAdapter(cfg) {
       try {
         await sleep(waitMs)
         if (_disposed) return
+        /* ★ 先记下「死掉的那个端口」，一会儿要用它回收残留内核（D-095） */
+        const deadPort = _activePort
         /* 清掉旧连接与端口线索，否则 ensureBrowser 会去连一个已经死掉的端口 */
         try { if (_conn) { _conn.onUnexpectedClose = null; _conn.close() } } catch (_) { /* ignore */ }
         _conn = null; _targetId = null; _activePort = cfg.cdp.port
         if (cfg.chromium.profileDir) {
           try { fs.unlinkSync(path.join(cfg.chromium.profileDir, 'DevToolsActivePort')) } catch (_) { /* ignore */ }
         }
-        /* 回收可能残留的内核进程，避免新旧两个实例抢同一个 profile */
-        if (typeof killStrayBrowser === 'function') {
-          try { killStrayBrowser() } catch (_) { /* ignore */ }
-        }
+        /* ★★ D-095：回收可能残留的内核进程，避免新旧两个实例抢同一个 profile。
+           原来这里是 `if (typeof killStrayBrowser === 'function')` —— 这个标识符全仓库不存在，
+           typeof 不抛错所以这段永远不执行。现在换成真的会动手的实现。 */
+        try {
+          const stray = await reclaimStrayKernel(deadPort, { pid: _kernelPid, waitMs: 4000 })
+          if (stray.reclaimed) logger.warn('PRECHECK', '已回收残留内核', stray)
+          else if (stray.reason !== 'no-devtools' && stray.reason !== 'no-port') {
+            logger.warn('PRECHECK', '残留内核回收未成功（继续尝试重启）', stray)
+          }
+        } catch (_) { /* 回收失败不阻断重启 */ }
         _browserClosedByUs = false
         await this.ensureBrowser()
         logger.info('PRECHECK', '内核已自动重启并重连', { attempt: _restartCount })
@@ -1381,6 +1389,80 @@ function createCdpAdapter(cfg) {
   return adapter;
 }
 
+/**
+ * ★★ D-095（2026-12-04）：**真的**回收残留内核。
+ *
+ * 【修复的是什么】
+ *   自动重启路径里原来写着：
+ *       `if (typeof killStrayBrowser === 'function') { killStrayBrowser() }`
+ *   而 `killStrayBrowser` 这个标识符**在本文件里根本没有定义**（全仓库只有这一处出现）。
+ *   `typeof 未定义标识符` 在 JS 里不抛错，只返回 'undefined' —— 于是这段代码
+ *   **永远不执行，也永远不报错**。看上去「崩溃后有个兜底回收」，实际什么也没做。
+ *   后果（和 args.js 里专门为 exit 21 写的归因对得上）：旧内核还占着 profile 与
+ *   单实例锁，新内核以 exit 21 退出，重试到上限后 BROWSER_CRASHED。
+ *
+ * 【现在做什么】
+ *   1. 探 /json/version —— 端口没响应就是没有残留，直接返回
+ *   2. 有 DevTools 端点 → 发 Browser.close（和 shutdown 里那段同一套做法），等它自己退
+ *   3. 到 waitMs 端口还在响应 → 若给了 pid，SIGKILL 它（只对**我们自己拉起**的 pid 这么做）
+ *   4. 全程不抛异常：回收失败只返回原因，由调用方决定继续还是报错
+ *
+ * @returns {Promise<{reclaimed:boolean, reason:string, port?:number, killed?:boolean}>}
+ */
+async function reclaimStrayKernel(port, opts) {
+  const o = opts || {};
+  const p = Number(port);
+  if (!Number.isFinite(p) || p <= 0) return { reclaimed: false, reason: 'no-port' };
+  const waitMs = Number(o.waitMs) > 0 ? Number(o.waitMs) : 4000;
+  const base = 'http://127.0.0.1:' + p;
+
+  const probe = async () => {
+    try {
+      const r = await fetch(base + '/json/version', { signal: AbortSignal.timeout(1200) });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch (_) { return null; }
+  };
+
+  const ver = await probe();
+  if (!ver || !ver.webSocketDebuggerUrl) return { reclaimed: false, reason: 'no-devtools', port: p };
+
+  /* 发 Browser.close —— 不用 _conn，那是当前连接池，这里要连的是**残留那个实例** */
+  await new Promise((resolve) => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    try {
+      const s = new WebSocket(ver.webSocketDebuggerUrl);
+      const timer = setTimeout(() => { try { s.close(); } catch (_) { /* ignore */ } fin(); }, 3000);
+      s.onopen = () => {
+        try { s.send(JSON.stringify({ id: 1, method: 'Browser.close' })); } catch (_) { /* ignore */ }
+        setTimeout(() => { clearTimeout(timer); try { s.close(); } catch (_) { /* ignore */ } fin(); }, 500);
+      };
+      s.onerror = () => { clearTimeout(timer); fin(); };
+      s.onclose = () => { clearTimeout(timer); fin(); };
+    } catch (_) { fin(); }
+  });
+
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await sleep(250);
+    if (!(await probe())) return { reclaimed: true, reason: 'closed', port: p };
+  }
+
+  /* 还活着 → 只杀我们自己拉起的那个 pid */
+  const pid = Number(o.pid);
+  if (Number.isFinite(pid) && pid > 0 && o.killPid !== false) {
+    try { process.kill(pid, 'SIGKILL'); } catch (_) { /* 已经不在或不许杀 */ }
+    const deadline2 = Date.now() + 3000;
+    while (Date.now() < deadline2) {
+      await sleep(250);
+      if (!(await probe())) return { reclaimed: true, reason: 'killed', port: p, killed: true };
+    }
+  }
+  return { reclaimed: false, reason: 'still-alive', port: p };
+}
+
 module.exports = {
-  createCdpAdapter
+  createCdpAdapter,
+  reclaimStrayKernel
 };

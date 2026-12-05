@@ -22,6 +22,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+/* ★★ D-118：隔离状态目录必须排在 require 引擎之前。
+   本文件前面几组用例（G1~G6）会构造 LearnMachine 并走 stop()，
+   而 G7 才设 CX_STATE_DIR —— 直接跑本文件时前几组就把假数据写进了
+   生产 engine/.state/learn.json 与 events.ndjson（实测已发生）。
+   跑 `scripts/run-all-tests.cjs` 时运营器会统一注入隔离目录，所以套件里看不出来；
+   但"直接跑单个测试文件"是最常见的调试动作，这条路也必须安全。 */
+process.env.CX_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-d073-'));
+
 let pass = 0;
 const fails = [];
 function ok(cond, name, extra) {

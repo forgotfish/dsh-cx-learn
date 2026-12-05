@@ -16,6 +16,12 @@
  * 用法：
  *   node scripts/run-all-tests.cjs            # 全量
  *   node scripts/run-all-tests.cjs --quiet    # 只打印每项结果与汇总
+ *   node scripts/run-all-tests.cjs --only=d115,d116   # 只跑匹配的文件名片段
+ *
+ * ★★ D-118：`--only=` 不只是方便 —— 它是**唯一安全的"单跑一个测试"方式**。
+ *   直接 `node engine/d115-*.test.cjs` 会绕过本脚本给子进程注入的
+ *   CX_STATE_DIR，于是会写进生产 `engine/.state/`（实测把主人的"上次看课结果"
+ *   改成了夹具的假数据）。要单跑，就用这个开关。
  * ==========================================================================*/
 'use strict';
 const os = require('node:os');
@@ -25,6 +31,13 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
 const QUIET = process.argv.includes('--quiet');
+/* --only=d115,d116 → 只跑文件名包含这些片段的测试 */
+const ONLY = (function () {
+  const a = process.argv.find((x) => x.indexOf('--only=') === 0);
+  if (!a) return null;
+  const parts = a.slice('--only='.length).split(',').map((s) => s.trim()).filter(Boolean);
+  return parts.length ? parts : null;
+})();
 const SKIP_DIRS = new Set(['node_modules', '.git', '.state', '.login', 'dist', 'lib', '_refs']);
 
 function walk(dir, out) {
@@ -43,14 +56,23 @@ const files = [];
 walk(ROOT, files);
 files.sort();
 
-if (!files.length) {
+/* ★ D-118：--only= 过滤（在排序之后，保持稳定顺序） */
+const selected = ONLY
+  ? files.filter((f) => ONLY.some((p) => path.basename(f).indexOf(p) >= 0))
+  : files;
+if (ONLY && !selected.length) {
+  console.error('✗ --only=' + ONLY.join(',') + ' 没有匹配任何测试文件');
+  process.exit(1);
+}
+
+if (!selected.length) {
   console.error('✗ 没找到任何 *.test.cjs');
   process.exit(1);
 }
 
 const failed = [];
 const t0 = Date.now();
-for (const f of files) {
+for (const f of selected) {
   const rel = path.relative(ROOT, f).split(path.sep).join('/');
   if (!QUIET) console.log('\n=========== ' + rel + ' ===========');
   /* ★ 统一给每个测试子进程注入隔离状态目录（D-081）：
@@ -74,7 +96,7 @@ const r = spawnSync(process.execPath, [f], {
 
 const secs = ((Date.now() - t0) / 1000).toFixed(1);
 console.log('\n============================================');
-console.log('测试文件 ' + files.length + ' 个，失败 ' + failed.length + ' 个，耗时 ' + secs + 's');
+console.log('测试文件 ' + selected.length + ' 个，失败 ' + failed.length + ' 个，耗时 ' + secs + 's');
 if (failed.length) {
   console.log('失败清单:');
   failed.forEach((x) => console.log('  ✗ ' + x));

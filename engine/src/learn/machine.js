@@ -16,76 +16,260 @@ const { humanize, logger } = require('../core/logging.js');
 const { emitQuestionEvent } = require('../core/questions.js');
 const { installProbeExpression } = require('./selectors.js');
 const { decideTaskPoint, kindOf, TASK_KIND } = require('./taskpoints.js');
-const { isVideoTaskDone, pendingSectionVideos, pickNextSection, pickStart } = require('./judge.js');
+const { isVideoTaskDone, sectionTaskDone, pendingSectionVideos, pickNextSection, pickStart, knowledgeIdOf } = require('./judge.js');
+/* ★ D-086：证据分级与仲裁（tier / classifyOutcome / summarize）。 */
+const Evidence = require('./evidence.js');
+/* ★ D-106：落盘前就地脱敏（URL 里的会话票据、路径里的用户名）。
+   注意这跟 repro.js 不重复：repro 是**导出时**的白名单投影，
+   这里管的是**原始诊断文件本身**——它们明文躺在 .state 里，
+   现实中最常见的泄露是有人直接把整个目录打包发出去。 */
+const { redactDeep } = require('../core/redact.js');
+
+/* ============================================================================
+ * outcome → 这一拍的效果（D-111）—— 单一真源
+ * ----------------------------------------------------------------------------
+ * 修复前：每个 return 各自手写 `progress: true/false`，同一个 outcome 在 74 处
+ * 各写一次布尔。D-099 就是这么错的 6 个：判据散在 84 个手写字面量里，
+ * 没有任何一处是"错的"，只是**不一致**。
+ *
+ * 现在：一个 outcome 的效果只在这里声明一次。代码里所有返回都走 _ret()，
+ * 找不到登记就直接抛错 —— 新 outcome 不登记就加不上去。
+ *
+ * 自检（d111-outcome-table.test.cjs）：
+ *   · 表里每一条都必须被真实用到（不许留下没用的条目）；
+ *   · 代码里每个 outcome 都必须在表里（不许绕过）；
+ *   · 表里的 progress/waiting 必须与所有实际返回点一致（不许写岔）。
+ * ==========================================================================*/
+const OUTCOME_EFFECT = {
+  /* ↓ 这两条的 progress 由 waitLoad() 的真实结果决定（调用点显式覆盖），
+     表里只登记「默认不算进展」的兜底值，保证未登记即抛错的契约不被绕过。 */
+  SECTION_ADVANCED:                { progress: false },
+  WAIT_LOAD_TIMEOUT:               { progress: false },
+  ALL_DONE:                         { progress: false },
+  CARD_NO_TARGET_VIDEO:             { progress: true },
+  CARD_SWITCHED:                    { progress: true },
+  CARD_SWITCH_SETTLE:               { progress: false, waiting: true },
+  CHAPTER_BOUNDARY:                 { progress: false },
+  CHAPTER_QUIZ_HANDLED:             { progress: true },
+  CHAPTER_QUIZ_PENDING:             { progress: true },
+  DIALOG_CLICK_FAIL:                { progress: false },
+  DIALOG_DISMISSED:                 { progress: true },
+  DOC_SCROLL_NOOP:                  { progress: false },
+  DOC_TASK_ERROR:                   { progress: false },
+  DOC_TASK_PROGRESS:                { progress: true },
+  DOC_TASK_WAITING:                 { progress: false, waiting: true },
+  FATAL_STOP:                       { progress: false },
+  LIVE_INFO_FAIL:                   { progress: false },
+  LIVE_NO_ID:                       { progress: false },
+  LIVE_PLAYER_LOST:                 { progress: false },
+  LIVE_START_FAIL:                  { progress: false },
+  LIVE_TIMEOUT:                     { progress: false },
+  LIVE_WAITING:                     { progress: false, waiting: true },
+  MAX_SECTIONS:                     { progress: false },
+  NEXT_VIDEO:                       { progress: true },
+  NEXT_VIDEO_UNSTARTABLE:           { progress: false },
+  NON_MEDIA_PROGRESS:               { progress: true },
+  NON_MEDIA_WAITING:                { progress: false, waiting: true },
+  PLAYING:                          { progress: true },
+  QUIZ_ALREADY_HANDLED:             { progress: true },
+  QUIZ_ANSWERED:                    { progress: true },
+  QUIZ_FILLED_ONLY:                 { progress: true },
+  QUIZ_IGNORED:                     { progress: true },
+  QUIZ_NONE:                        { progress: false },
+  QUIZ_PICK_FAIL:                   { progress: false },
+  QUIZ_SAVED_NO_BUTTON:             { progress: true },
+  QUIZ_SUBMIT_FAIL:                 { progress: false },
+  QUIZ_SUBMIT_SKIPPED_INCOMPLETE:   { progress: true },
+  QUIZ_UNCLASSIFIED_IGNORED:        { progress: true },
+  RESUMED:                          { progress: true },
+  RESUME_FAIL:                      { progress: false },
+  RESUME_PENDING:                   { progress: false },
+  RISK_CONTROL_RECOVERED:           { progress: true },
+  RISK_CONTROL_WAIT:                { progress: false },
+  SECTION_STUCK:                    { progress: false },
+  SECTION_STUCK_NON_MEDIA:          { progress: false },
+  STOPPED:                          { progress: false },
+  TASKPOINT_WAIT:                   { progress: true },
+  TOC_CLICK_FAIL:                   { progress: false },
+  TOC_MISSING:                      { progress: false },
+  VIDEO_GONE:                       { progress: false },
+  VIDEO_QUIZ_CONTINUED:             { progress: true },
+  VIDEO_QUIZ_CORRECT:               { progress: true },
+  VIDEO_QUIZ_EXHAUSTED:             { progress: false },
+  VIDEO_QUIZ_NONE:                  { progress: false },
+  VIDEO_QUIZ_NO_ATTEMPTS:           { progress: false },
+  VIDEO_QUIZ_NO_OPTIONS:            { progress: false },
+  VIDEO_QUIZ_PASSED:                { progress: true },
+  VIDEO_QUIZ_REVIEW_REQUIRED:       { progress: false },
+  VIDEO_RELOADED:                   { progress: true },
+  VIDEO_STALLED:                    { progress: false },
+  VIDEO_UNREACHABLE:                { progress: false },
+  WAIT_LOAD:                        { progress: false },
+  WAIT_VIDEO_CONFIRM:               { progress: false },
+};
+
+/* ============================================================================
+ * 本节级状态（D-109）—— 为什么必须是一个对象
+ * ----------------------------------------------------------------------------
+ * 修复前：「换节要清零」这件事靠**两段手写赋值**维持，散在 advanceSection 里
+ * （中间还隔着 `_waitTarget`），一共 38 个字段。这带来两个必然结果：
+ *
+ *   1. **忘记清零是常态**，不是意外。D-105（`_startedVideoSrcs`）就是这么来的：
+ *      上一节播过的 src 留在集合里，下一节没起播也被判「本次启动过」，
+ *      于是允许直接拿 `ended` 下「看完了」的结论 —— 进度跳着走。
+ *   2. **没人看得全**。审计时我第一次也漏了第二段（`_waitTarget` 之后那 15 行），
+ *      因为「重置」被拆成了两处。拆开的东西必然会被漏看。
+ *
+ * 现在：所有本节级字段**只能**存在于 `this.sec`，换节 = `this.sec = createSectionState()`。
+ *   · 清不清零不再取决于谁记得写，取决于对象是不是新建的 —— 原子操作，无法漏；
+ *   · 新增字段必须加进 SECTION_STATE，否则它落在 this 上（运行级），
+ *     会被 `d109-section-state.test.cjs` 的分类门禁当场拦下。
+ *
+ * 为什么用访问器代理而不是把 248 处 `this._x` 全改成 `this.sec.x`：
+ *   248 处手改的错误率高于收益，而且会让 diff 淹没真正的语义变化。
+ *   代理只改「存哪儿」，不改「怎么写」，调用点一行不动。
+ * ==========================================================================*/
+const SECTION_STATE = {
+  /* 位置与身份 */
+  currentChapterIdValue: () => '',   /* 本节 chapterId（重载页面时用；课程 URL 里固定是第一节） */
+  waitTarget: () => null,         /* 点在等哪一节：{tocFrameId,index,chapterId,title} */
+  /* 视频账本 */
+  videoSeenThisSection: () => false,
+  waitTicks: () => 0,
+  attemptedVideoIds: () => new Set(),      /* 点过起播的 objectid（点击前写入，与成功解耦） */
+  startedVideoIds: () => new Set(),        /* 确认真起播的 objectid */
+  unstartableVideoIds: () => new Map(),    /* Map<objectid, 次数>：试过 N 次仍起不来 */
+  startedVideoSrcs: () => new Set(),       /* D-105：按 src 的「本次起播过」指纹 */
+  videoEntryDone: () => new Map(),         /* D-073：进节时平台是否已绿快照 */
+  videoEntryTime: () => new Map(),         /* D-077：进节 currentTime */
+  videoEntryPct: () => new Map(),          /* D-079：进节 progress（pct 增量用） */
+  /* 播放推进量（D-077：判"这一节到底播了多久"的唯一依据） */
+  maxAdvanceThisSection: () => 0,
+  maxProgressThisSection: () => 0,
+  lastPlayingTime: () => 0,                /* D-076 */
+  lastPlayingKey: () => '',                /* D-079：上次播放的视频身份 */
+  /* 停滞 / 恢复 / 加载 */
+  stallTicks: () => 0,
+  lastProgressTime: () => undefined,
+  resumeAttempts: () => 0,
+  videoProgressTicks: () => 0,
+  lastVideoFrameId: () => null,
+  lastVideoKey: () => '',                  /* D-080：视频身份（objectid/src） */
+  lastVideoCurrentTime: () => undefined,
+  lastVideoDuration: () => undefined,
+  lastVideoSrc: () => '',
+  staleLoadRetries: () => 0,
+  mutedTried: () => false,
+  /* 卡片（换卡豁免 / 结不了论计时 / 日志限流） */
+  cardSwitchAt: () => 0,
+  sectionStuckSince: () => 0,
+  throttleAt: () => new Map(),
+  /* 章节测验交互状态 */
+  quizTabOpened: () => false,
+  quizTabWaitTicks: () => 0,
+  quizTabDoneFor: () => null,
+  quizIgnoreTicks: () => 0,
+  quizDecisionKey: () => '',               /* D-083：决策日志节流键 */
+  quizNoTabKey: () => '',                  /* D-083：「没有测验标签」日志节流键 */
+  /* 主动诊断 */
+  proactiveSnapTicks: () => 0,             /* D-078 */
+  proactiveSnapDone: () => false,          /* D-078 */
+};
+
+/** 全新的一节状态。换节就调它一次，不做增量清零。 */
+function createSectionState() {
+  const out = {};
+  for (const k of Object.keys(SECTION_STATE)) out[k] = SECTION_STATE[k]();
+  return out;
+}
+
+/**
+ * 把 `this._<name>` 全部代理到 `this.sec.<name>`（原型级，只装一次）。
+ * 目的：调用点一个字都不用改，但存储位置从「74 个平铺字段」变成「一个对象」。
+ */
+function installSectionStateProxies(Klass) {
+  for (const name of Object.keys(SECTION_STATE)) {
+    Object.defineProperty(Klass.prototype, '_' + name, {
+      get() {
+        if (!this.sec) this.sec = createSectionState();
+        /* 键名必须与 SECTION_STATE 完全一致。写错时不返回 undefined ——
+           那会让「本节是否看过视频」这类判据静默变成 falsy，进而悄悄改变结论。
+           D-109 实现时就踩过：chapterId / seenVideo 两个键名和真实字段名对不上。 */
+        if (!Object.prototype.hasOwnProperty.call(this.sec, name)) {
+          throw new Error('SECTION_STATE 缺少键: ' + name + '（代理名 _' + name + '）');
+        }
+        return this.sec[name];
+      },
+      set(v) {
+        if (!this.sec) this.sec = createSectionState();
+        if (!Object.prototype.hasOwnProperty.call(this.sec, name)) {
+          throw new Error('SECTION_STATE 缺少键: ' + name + '（代理名 _' + name + '）');
+        }
+        this.sec[name] = v;
+      },
+      configurable: true,
+      enumerable: false,
+    });
+  }
+}
 
 /* ============================================================================
  * 第 6 节 · 业务状态机
  *   PLAYING_CHECK → QUIZ_INTERRUPT → SECTION_ADVANCE → WAIT_LOAD → IDLE(轮询)
  *   任意状态 → FATAL_STOP（人工验证 / 登录失效 / 连续失败 / 防呆）
  * ==========================================================================*/
-const NORMAL_STOP = ['all_done_or_no_target', 'toc_end_reached', 'toc_all_done', 'max_sections_reached', 'chapter_boundary', 'max_runtime_exceeded', 'user_abort'];
+/* ★ D-119：`toc_end_quiz_skipped` 也算正常收尾 —— 它是「能跑的都跑完了，
+   剩下章节测验按策略不做」，不是故障。但它**不**等于 toc_end_reached：
+   收尾日志会明确写「本节只剩章节测验，需要人工决定是否作答」。 */
+const NORMAL_STOP = ['all_done_or_no_target', 'toc_end_reached', 'toc_all_done', 'toc_end_quiz_skipped', 'max_sections_reached', 'chapter_boundary', 'max_runtime_exceeded', 'user_abort'];
 
 class LearnMachine {
   constructor(adapter, cfg) {
     this.adapter = adapter;
     this.cfg = cfg;
+    /* ★ D-109：本节级状态必须**先**建出来 —— 下面所有 `this._<本节字段>` 的读写
+       都通过访问器代理落到这个对象里。换节时整对象替换，不做增量清零。 */
+    this.sec = createSectionState();
     this._startedAt = Date.now();          /* D-083：resume.elapsedMs 用 */
     this.counters = { sectionsCompleted: 0, sectionsSkipped: 0, quizzesAnswered: 0, quizzesSaved: 0, dialogsDismissed: 0, skippedQuizUnsupported: 0 };
+    /* ★ D-086（B）：逐节结果（带依据 + 证据等级）。收尾按语义分桶，不再只有一个 skipped 数。 */
+    this.outcomes = [];
     this.failures = 0;
     this.stopReason = null;
     this.stoppedNormally = false;
     this._lastState = null;
     this._lastCurIdx = null;
     this._currentTitle = '当前节';
-    this._videoSeenThisSection = false;
-    this._waitTicks = 0;
-    this._mutedTried = false;
-    /* ★ 2026-10-29：本次运行「真正启动过」的视频 src 指纹集合。
-       参考 xuexitong-ai-assistant 的 startedVideos（WeakSet<HTMLVideoElement>）：
-       只有本次运行亲自推动播放过的视频，才允许用 ended/进度 判定「播完」；
-       历史残留的播放器（duration=0、ended 默认 true、或上次留下的旧 currentTime）
-       一律不能作为完成证据 —— 这正是 3.3↔3.4 空转的根因。
-       CDP 侧拿不到元素引用，改用 currentSrc 指纹代替。 */
-    this._startedVideoSrcs = new Set();
-    /* ★ 2026-11-18（D-039）：按 **objectid** 记账的本节视频账本。
-       为什么不用 src：src 是播放器实现细节，MSE/blob 时为空 → 全塌缩成一个键；
-       而 objectid 是任务点身份，判定层本来就有，必须贯穿到动作/记账/验证三层。
-         · _attemptedVideoIds ：已「尝试起播」过的（在点击**之前**写入，与成功解耦）
-         · _startedVideoIds   ：已确认**真的起播**的（currentTime 前进 / paused=false）
-         · _unstartableVideoIds：试过 N 次仍起不来的（Map<objectid, 次数>） */
-    this._attemptedVideoIds = new Set();
-    this._startedVideoIds = new Set();
-    this._unstartableVideoIds = new Map();
+    /* 本节级的 38 个字段（视频账本 / 停滞计数 / 测验交互 / 诊断窗口 …）
+       现在全部活在 `this.sec` 里，由 SECTION_STATE 统一定义初值 ——
+       它们不再出现在构造器里，因为「初值」和「换节清零」必须是同一份定义，
+       否则两边迟早写岔（D-105 就是只在切节块漏了一个）。 */
     /* ★ 2026-11-15（GitHub Issue #1）：本节「各 frame 里的 <video> 清单」，
        由 gatherState 每次扫描填充（带 frameId / frameUrl / objectid）。
        一节课可能有多个视频任务点、每个任务点一个独立播放器 iframe，
-       只有这份清单才能把「未完成的任务点」映射到「该播哪个播放器」。 */
+       只有这份清单才能把「未完成的任务点」映射到「该播哪个播放器」。
+       —— 运行级：它每拍都会被 gatherState 整体覆盖，不是累加状态。 */
     this._lastVideos = [];
     /* ★ D-082：当前卡片 DOM 摘要（run 级，仅诊断快照 / 复现包用，不参与判定）。 */
     this._lastCardDom = null;
-    /* ★ D-083：document/课件卡结构快照，每节最多一张。 */
-    this._docSnapDone = false;
+    /* ★ D-084：已落过结构快照的 cardid（run 级，按卡去重，不按节 —— 一节多卡每张都要留样本）。 */
+    this._cardSnapKeys = new Set();
     /* ★ 2026-11-16（D-027）：直播回放状态。
        _livePlayer = { targetId, liveId } —— 复用同一个播放器标签页，杜绝越堆越多；
        _liveCtx = { key, userid, clazzid, courseid } —— liveinfo 需要的上下文，抓一次缓存。 */
     this._livePlayer = null;
     this._liveCtx = null;
-    // 视频播放停滞检测（CDN 签名过期 → 源 403 → 进度卡住）
-    this._stallTicks = 0;
-    this._lastProgressTime = undefined;
-    this._resumeAttempts = 0;
-    this._lastVideoFrameId = null;
-    this._lastVideoKey = '';          /* D-080：视频身份（objectid/src），换视频判定用 */
-    this._lastVideoCurrentTime = undefined;
-    this._lastVideoDuration = undefined;
-    this._lastVideoSrc = '';
-    this._videoProgressTicks = 0;
-    // 当前节的 chapterId（重载页面时要用，课程 URL 里的是固定的第一节）
-    this._currentChapterIdValue = '';
-    // 章内「章节测验」状态
-    this._quizTabOpened = false;
-    this._quizTabWaitTicks = 0;
-    this._quizTabDoneFor = null;
+    /* ★ D-102：直播的「长等待」必须切成**一拍一片**，不能在一个 tick 里死等 150 分钟。
+       原来 handleLiveTask 内部是 while (Date.now() < deadline) { sleep(60s); … }，
+       整段都发生在**同一拍**里 —— 于是那一拍期间：
+         · run.js 的 maxRuntimeMs 兜底不生效（循环不出来就不检查）
+         · 无进展计数不更新（期间没有任何 tick 返回 progress）
+         · 用户点「停止」也进不来（没有机会回到主循环看 stopReason）
+       现在把「已经等了多久 / 掉线几次」挂在实例上，每拍只 sleep **一个** poll 周期就返回，
+       由主循环继续调度 —— 停止、兜底、无进展检测全部恢复有效。
+       _liveWait = { liveId, startedAt, reviveAttempts, last, playerId }
+       —— 运行级：一场直播可能跨多节，不能跟着换节清零。 */
+    this._liveWait = null;
     this._quizTabChapter = null;
     // 随堂题：记住「这道题已经问过 AI 了」，避免同一题反复问模型（D-019）
     this._videoQuizAiForKey = null;
@@ -143,7 +327,9 @@ class LearnMachine {
         counters: this.counters,
       };
       const jsonPath = path.join(dir, stamp + '-' + reason + '.json');
-      fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
+      /* ★ D-106：脱敏后再落盘。诊断价值保留（knowledgeid/objectid 这些结构标识不动），
+         抹掉的是会话票据与本机用户名的路径。 */
+      fs.writeFileSync(jsonPath, JSON.stringify(redactDeep(payload), null, 2), 'utf8');
       let pngPath = '';
       try {
         pngPath = path.join(dir, stamp + '-' + reason + '.png');
@@ -170,19 +356,37 @@ class LearnMachine {
       const st = this._lastState || {};
       const toc = st.toc || {};
       const items = Array.isArray(toc.items) ? toc.items : [];
+      /* ★★ D-115：目录里**混着章标题**（`.firstLayer` → `chapterHeader:true`），它不是小节。
+         旧口径把章头也算成小节：真机 12-05 报 `total:52 / tocDone:40 / tocRemaining:12`，
+         而平台真实是 **41 小节 / 40 完成 / 1 未完成**（11.3）—— 差的正好是 11 个章头。
+         虚高的 12 会让人以为「还漏了一整章」，把一条真缺陷淹掉。
+         章头只参与章号计算（judge.chapterNoOf），不参与「还剩几节」。 */
+      const secs = items.filter((x) => x && !x.chapterHeader);
       let idx = -1;
-      if (this._lastCurIdx != null && this._lastCurIdx >= 0 && this._lastCurIdx < items.length) idx = this._lastCurIdx;
-      else idx = items.findIndex((x) => x && x.current);
-      const done = items.filter((x) => x && x.done).length;
+      if (this._lastCurIdx != null && this._lastCurIdx >= 0 && this._lastCurIdx < items.length) idx = secs.indexOf(items[this._lastCurIdx]);
+      else idx = secs.findIndex((x) => x && x.current);
+      const done = secs.filter((x) => x && x.done).length;
+      /* ★ D-084（复测 §6）：原来的 `done/remaining` 混了两个口径，复测直接指出它自相矛盾
+         （轮 A `done=11/remaining=9` 却 `toc_end_reached`；轮 B `completed=5` 而 `done=3`）。
+         根因：`done` 来自**平台目录标记**，平台自己会滞后；`completed` 来自**引擎计数**。
+         两个数放在一起又不标来源，读的人一定会当成「可信进度」。
+         现在拆成两个命名空间，名字里就带来源：
+           · tocDone / tocRemaining  —— 平台视角，**可能滞后**，不能用来判断有没有漏节
+           · engineCompleted / engineSkipped —— 引擎本轮实际推动/跳过的节数
+         字段改名而不是加别名：两个来源并存时，含糊的名字比少一个字段更危险。 */
       return {
         section: this._currentTitle,
         index: idx >= 0 ? idx + 1 : 0,      /* 1-based，便于人读 */
-        total: items.length,
-        done,
-        remaining: Math.max(0, items.length - done),
+        total: secs.length,
+        tocDone: done,
+        tocRemaining: Math.max(0, secs.length - done),
+        /* 章头单独报，避免「总数对不上」又要人去数一遍（D-115） */
+        tocChapterHeaders: items.length - secs.length,
+        tocDoneSource: 'platform-toc',
+        tocMayLag: true,
+        engineCompleted: this.counters.sectionsCompleted,
+        engineSkipped: this.counters.sectionsSkipped,
         elapsedMs: this._startedAt ? (Date.now() - this._startedAt) : 0,
-        completed: this.counters.sectionsCompleted,
-        skipped: this.counters.sectionsSkipped,
       };
     } catch (_) { return null; }
   }
@@ -192,7 +396,31 @@ class LearnMachine {
     this.stopReason = reason;
     this.stoppedNormally = NORMAL_STOP.indexOf(reason) >= 0;
     const resume = this._resumeInfo();
-    logger.info('LOOP', '达到停止条件', { reason, counters: this.counters, resume });
+    /* ★ D-086（B）：收尾必须给**语义结论**，不能只给两个数字。
+       「22 节全跳过、0 错误」在技术上正确、在语义上等于撒谎 —— 用户读成「刷完了」。
+       这里把每节按证据等级分桶，并且：一节没真播、也没有可信的「早就完成」→ 打可疑标记。 */
+    const sum = this.summary();
+    if (sum.suspect) {
+      logger.warn('LOOP', '⚠ 本轮结果可疑：一节都没真播，也没有可信的「早就完成」证据', {
+        reason,
+        total: sum.total,
+        played: sum.played,
+        platformConfirmed: sum.platformConfirmed,
+        unverified: sum.unverified,
+        byReason: sum.byReason,
+        hint: '这不是「已刷完」，而是「没刷成」。请核对课程目录里各节的完成标记。',
+        samples: sum.unverifiedSections.slice(0, 5),
+      });
+    }
+    logger.info('LOOP', '本轮结论：' + Evidence.describe(sum), { reason, summary: sum });
+    /* ★ D-086（B）：可疑结果这个标记与「怎么停的」无关。
+       哪怕是 toc_end_reached 这种正常原因，只要一节没真播、也没有可信证据，就必须打上。 */
+    if (sum.suspect) this.suspectResult = true;
+    if (sum.suspect && this.stoppedNormally) {
+      /* 正常停止但结果是空的 → 不允许再用「正常结束」这个结论。 */
+      this.stoppedNormally = false;
+    }
+    logger.info('LOOP', '达到停止条件', { reason, counters: this.counters, resume, summary: sum });
     /* ★ 分层：把停止事实写进中间文件，插件/另一层不必解析日志 */
     try {
       if (BUS && BUS.reportLearn) {
@@ -202,6 +430,9 @@ class LearnMachine {
           section: this._currentTitle,
           counters: this.counters,
           resume,
+          summary: sum,
+          outcomes: (this.outcomes || []).slice(-50),
+          suspectResult: !!this.suspectResult,
         });
       }
       busEmit('learn', 'stop', { reason, section: this._currentTitle });
@@ -219,7 +450,7 @@ class LearnMachine {
     if (code === 'LOGIN_REQUIRED' && resume) {
       logger.error('FATAL', '会话被平台判失效 —— 下次登录后从该节继续即可（进度在服务端，不会丢）', {
         section: resume.section, index: resume.index, total: resume.total,
-        done: resume.done, remaining: resume.remaining,
+        engineCompleted: resume.engineCompleted, tocDone: resume.tocDone,
         elapsedMin: Math.round((resume.elapsedMs || 0) / 60000),
       });
     }
@@ -504,6 +735,14 @@ class LearnMachine {
   async tick() {
     const st = await this.gatherState();
 
+    /* ★ D-084（复测 §4 / §9-2）：**测验决策日志必须每节都打一次，包括 chapterQuiz=skip**。
+       上一版把它放在「视频播完」分支里，复测用 6 个视频节证明了两件事：
+         (a) 那条分支在「整节已被平台标完成」时根本走不到（D-081 早退抢先）；
+         (b) 即使走到，`_chapterQuizMode()==='skip'` 也会在更早处 short-circuit。
+       ⇒ 结果仍然是「QUIZTAB 零行」，依然不可证伪。这里挪到 tick 的第一拍（按节节流），
+       与任何分支无关；`decision` 里 skip 档会明确写 `skip-by-mode`。 */
+    this._noteQuizDecision(st);
+
     /* ★ 2026-10-28：运行时风控检查（不只是 navigate 时）。
        实测：播放过程中超星也可能把当前页跳转到 detect.chaoxing.com，
        此时 gatherState 拿到的 frames 会异常，最终表现为 UNRECOGNIZED_PAGE。
@@ -535,14 +774,14 @@ class LearnMachine {
               attempt: this._detectRetry, url: String(after).slice(0, 140),
             });
             this.failures = 0;
-            return { progress: true, outcome: 'RISK_CONTROL_RECOVERED' };
+            return this._ret('RISK_CONTROL_RECOVERED');
           }
         } catch (e) {
           logger.warn('RISK_CONTROL', '播放中风控刷新出错', {
             attempt: this._detectRetry, err: String((e && e.message) || e).slice(0, 120),
           });
         }
-        return { progress: false, outcome: 'RISK_CONTROL_WAIT' };
+        return this._ret('RISK_CONTROL_WAIT');
       }
 
       logger.error('RISK_CONTROL', '播放中风控重试已达上限，停止运行', {
@@ -557,7 +796,7 @@ class LearnMachine {
         '超星风控未解除（已重试 ' + maxRetries + ' 次）：多终端登录/异常学习判定。'
         + (msg ? ' 平台提示：' + String(msg).slice(0, 120) : '')
         + ' 请退出手机端学习通 App 后等待 10-30 分钟再试。');
-      return { progress: false, outcome: 'FATAL_STOP' };
+      return this._ret('FATAL_STOP');
     }
     this._detectRetry = 0;
 
@@ -610,11 +849,11 @@ class LearnMachine {
     /* —— 安全闸门（最高优先级，立即 FATAL）—— */
     if (st.human.length) {
       this.fatalStop('HUMAN_VERIFICATION', 'FATAL: 需要人工介入 — 检测到人脸识别/活体/验证码特征: ' + st.human.map((h) => h.evidence).join(', '), { frames: st.human.map((h) => h.frameId) });
-      return { progress: false, outcome: 'FATAL_STOP' };
+      return this._ret('FATAL_STOP');
     }
     if (st.loginInvalid) {
       this.fatalStop('LOGIN_REQUIRED', '登录态失效（' + st.loginEvidence.join('; ') + '）。请在浏览器 profile 中人工重新登录后重跑；脚本不会自动登录。');
-      return { progress: false, outcome: 'FATAL_STOP' };
+      return this._ret('FATAL_STOP');
     }
 
     /* —— P0：防挂机弹窗。非普通确认弹窗不自动处理，避免误点题目按钮 —— */
@@ -624,11 +863,11 @@ class LearnMachine {
       if (r.ok) {
         this.counters.dialogsDismissed += 1;
         logger.info('DIALOG', 'P0 防挂机弹窗已关闭并尝试恢复播放', { kind: dlg.kind, text: dlg.text.slice(0, 60), layer: dlg.layer, note: dlg.note });
-        return { progress: true, outcome: 'DIALOG_DISMISSED' };
+        return this._ret('DIALOG_DISMISSED');
       }
       logger.warn('DIALOG', 'P0 防挂机弹窗主按钮点击失败', { kind: dlg.kind });
       this.failures += 1;
-      return { progress: false, outcome: 'DIALOG_CLICK_FAIL' };
+      return this._ret('DIALOG_CLICK_FAIL');
     }
 
     /* ★★★ 2026-10-30 修正顺序：先判「本节视频任务已完成」，再谈题目 ★★★
@@ -655,10 +894,13 @@ class LearnMachine {
           cards: this._cardScan ? this._cardScan.size : 0,
           note: 'D-081：避免 document 卡永远扫不到导致并集 fail-closed 空等到超时',
         });
-        this._countSectionOutcome();
+        /* ★ D-084：走之前把当下这张卡的结构留下 —— 这一条早退正是 D-083 那个采集点
+           永远触发不到的原因（平台标完成 → 早退 → noTarget 不出现）。 */
+        this._captureCardSnapshot(st, this._cardCollect, 'done_section_early_exit');
+        
         this.failures = 0;
         this._resetSectionWait();
-        return this.advanceSection(st);
+        return this.advanceSection(st, { by: 'toc-section-done', note: 'D-081 早退：目录整节标完成' });
       }
 
       /* ★ D-064：先确保本节所有知识卡片都被扫描过（必要时切卡）。
@@ -714,6 +956,27 @@ class LearnMachine {
             title: this._currentTitle, cards: this._cardScan ? this._cardScan.size : 0,
           });
         } else {
+          /* ★★ D-089（主人实测 2026-12-03）：**视频绿了不等于这一节能走**。
+             现场：8.1 视频播完、目录 unfinish 还是 1、页面上那个 PDF 任务点
+             （07-1 …生态文明建设理论与制度.pdf）挂着橙点，从来没被点开过。
+             旧代码在这一行直接 advanceSection → PDF 被静默跳过。
+
+             主人给的完成规则很明确：**PDF 点进去、全部拉到底，就算完成。**
+             所以切节前必须问一句：「本节还有没有没做的文档类任务点？」
+             有 → 先去把它点开拉到底，不许切节。 */
+          const docStep = await this._ensureDocTasksDone(st);
+          if (docStep) {
+            /* ★ D-089：上一轮真机日志里，D-089 打完"已拉到末尾" 40ms 后就切节了，
+               光看日志分不清是闸门没拦住还是同一拍又走了一遍。
+               这行日志的作用就是**留下明确痕迹**：看到它就不该看到切节。 */
+            logger.info('ADVANCE', 'D-089 闸门生效：本节还有文档任务点，本拍不切节', {
+              title: this._currentTitle,
+              pendingKinds: docStep.pendingKinds || [],
+              outcome: docStep.outcome || '',
+            });
+            return docStep;
+          }
+
           logger.info('ADVANCE', '本节视频任务已完成（测验按策略跳过），直接切下一节', {
             title: this._currentTitle,
             progress: (st.video && st.video.progress) || 0,
@@ -721,9 +984,9 @@ class LearnMachine {
             unfinish: doneNow.unfinish,
             total: doneNow.total,
           });
-          this._countSectionOutcome();  /* D-073 唯一出口（原 sectionsSkipped += 1） */
+            /* D-073 唯一出口（原 sectionsSkipped += 1） */
           this.failures = 0;
-          return this.advanceSection(st);
+          return this.advanceSection(st, { by: doneNow.by, conflicts: doneNow.conflicts, note: 'D-073 出口：进节时平台已绿' });
         }
       }
     }
@@ -737,7 +1000,9 @@ class LearnMachine {
     /* —— P2：章节作业/泛化题目只停止；绝不答题或自动切回视频 —— */
     if (st.quiz && st.quiz.present) {
       const r = await this.handleQuiz(st);
-      return r;
+      /* ★ D-115：null = 「本拍不接管」——本节还有没做完的任务点（视频/文档），
+         测验只按策略留空。这时必须继续往下走视频路径，不能把 null 当成一个 outcome。 */
+      if (r) return r;
     }
 
     /* —— 已切到「章节测验」标签：等题目加载 ——
@@ -745,8 +1010,8 @@ class LearnMachine {
        否则会走「无视频→跳过」分支把这一节误判为非视频任务点。 */
     if (this._quizTabOpened) {
       const r = await this.continueChapterQuiz();
-      if (r === 'pending') return { progress: true, outcome: 'CHAPTER_QUIZ_PENDING' };
-      return { progress: true, outcome: 'CHAPTER_QUIZ_HANDLED' };
+      if (r === 'pending') return this._ret('CHAPTER_QUIZ_PENDING');
+      return this._ret('CHAPTER_QUIZ_HANDLED');
     }
 
     /* —— 视频状态（P0 / P1）—— */
@@ -804,7 +1069,7 @@ class LearnMachine {
               nextFrame: nextVid.frameId,
             });
             const r = await this.playSectionVideo(st, nextVid);
-            if (r.ok) return { progress: true, outcome: 'NEXT_VIDEO' };
+            if (r.ok) return this._ret('NEXT_VIDEO');
             /* ★ D-039：起播失败**不再是致命错误**，也不再静默回循环头：
                本次已把该候选写进 attempted，下一拍会自动换下一个候选；
                只有「所有候选都试过/都起不来」时才收口（下面是那个分支）。 */
@@ -813,7 +1078,7 @@ class LearnMachine {
               objectid: String((nextVid && nextVid.objectid) || '').slice(0, 12),
               pendingVideos: pv.pending.length,
             });
-            return { progress: false, outcome: 'NEXT_VIDEO_UNSTARTABLE' };
+            return this._ret('NEXT_VIDEO_UNSTARTABLE');
           }
           /* 没有可挑的候选了。要区分两种截然不同的情形：
              (a) 候选都**起播失败**过（unstartable>0）→ 独立终态：报错+快照+停机；
@@ -834,7 +1099,7 @@ class LearnMachine {
             });
             try { this._dumpStuckVideos(st, pv, stuck); } catch (_) { /* ignore */ }
             this.stop('video_task_unreachable');
-            return { progress: false, outcome: 'STOPPED' };
+            return this._ret('STOPPED');
           }
           logger.warn('ADVANCE', '本节剩余视频任务点均已尝试过，等待平台记账，本轮不切节', {
             title: this._currentTitle, pendingVideos: pv.pending.length, totalVideos: pv.total,
@@ -872,7 +1137,7 @@ class LearnMachine {
           }
           if (this.cfg.safety.stopOnSnapshot === true) {
             this.stop('video_not_confirmed_snapshot');
-            return { progress: false, outcome: 'STOPPED' };
+            return this._ret('STOPPED');
           }
           /* ★ 2026-10-31 真机：3.4 播完（ended，755.4/772.2s=97.8%）但任务点 not-done，
              目录 current 被页面自己拉回上一节 → 跟随 → 再点回来 → 再播完，
@@ -893,7 +1158,7 @@ class LearnMachine {
               sectionCompleted: this.counters.sectionsCompleted,
             });
             this.stop('video_not_confirmed');
-            return { progress: false, outcome: 'STOPPED' };
+            return this._ret('STOPPED');
           }
         } else {
           this._unconfirmedStreak = 0;
@@ -902,13 +1167,13 @@ class LearnMachine {
         /* ★ 2026-11-15（Issue #1）：本节还有未完成的视频任务点 → 不管本节「当前视频」
            判成什么，都**不允许**切节、也不许 +1 计数。绝不提前跳节。 */
         if (blockAdvance) {
-          return { progress: false, outcome: 'WAIT_VIDEO_CONFIRM' };
+          return this._ret('WAIT_VIDEO_CONFIRM');
         }
         // 本章若有「章节测验」标签，先切过去把题答完，再进入下一节
         this._noteQuizDecision(st);
         const quizDone = await this.maybeHandleChapterQuiz(st);
-        if (quizDone === 'handled') return { progress: true, outcome: 'CHAPTER_QUIZ_HANDLED' };
-        if (quizDone === 'pending') return { progress: true, outcome: 'CHAPTER_QUIZ_PENDING' };
+        if (quizDone === 'handled') return this._ret('CHAPTER_QUIZ_HANDLED');
+        if (quizDone === 'pending') return this._ret('CHAPTER_QUIZ_PENDING');
         /* ★ 2026-11-15（Issue #1）：本节所有视频任务点都播过了，才真正算「完成一节」。
            计数挪到真切节之前（以前写在播完那一刻，任务点没播也 +1，上报虚高）。 */
         /* ★ D-064：当前挂载卡片的视频播完 ≠ 本节读完。多卡片节用「并集」再拦一道：
@@ -919,10 +1184,10 @@ class LearnMachine {
           logger.info('ADVANCE', '本节仍有其他知识卡片未完成，暂不切节', {
             title: this._currentTitle, cards: this._cardScan ? this._cardScan.size : 0,
           });
-          return { progress: false, outcome: 'WAIT_VIDEO_CONFIRM' };
+          return this._ret('WAIT_VIDEO_CONFIRM');
         }
-        this._countSectionOutcome();  /* D-073 唯一出口（原 sectionsCompleted += 1） */
-        return this.advanceSection(st);
+          /* D-073 唯一出口（原 sectionsCompleted += 1） */
+        return this.advanceSection(st, { by: 'played-here', note: 'D-073 出口：播放结束后平台确认' });
       }
       if (st.video.paused) {
         /* ★ 顺序很重要：先点播放，再判断是不是真卡死。
@@ -952,7 +1217,7 @@ class LearnMachine {
               layer: r.layer, progress: after.progress, currentTime: after.currentTime,
               readyState: after.readyState, buffered: (after.buffered || []).length,
             });
-            return { progress: true, outcome: 'RESUMED' };
+            return this._ret('RESUMED');
           }
           /* 点完还是不动：可能是 CDN 源失效（403）⇒ 重新加载页面取新签名 */
           this._resumeAttempts = (this._resumeAttempts || 0) + 1;
@@ -966,14 +1231,41 @@ class LearnMachine {
           if (this._resumeAttempts >= 2) {
             const fixed = await this.reloadForFreshVideo();
             this._resumeAttempts = 0;
-            if (fixed) return { progress: true, outcome: 'VIDEO_RELOADED' };
+            if (fixed) return this._ret('VIDEO_RELOADED');
             this.failures += 1;
+            /* ★ D-099（真机级复现：假平台 + 真内核，Edge 158）：媒体**硬错**要按 objectid 记账。
+               现场：<video> 有 error=4（MEDIA_ERR_SRC_NOT_SUPPORTED，404/403 都是这个码），
+               readyState 恒 0、currentTime 恒 0。旧代码只把 this.failures +1，
+               于是「点了播放但没动」永远拿不到一个带 objectid 的停机码，
+               只能靠通用失败计数去猜是页面坏了还是这个视频坏了。
+               现在：媒体硬错 → 记到该 objectid 名下；够 3 次 → 直接 video_task_unreachable。 */
+            const mediaErr = this._noteMediaError(st.video);
+            if (mediaErr.attempts >= 3) {
+              logger.error('PLAYING_CHECK', '同一个视频 3 次都起不来（媒体硬错），停机（video_task_unreachable）', {
+                section: this._currentTitle,
+                objectid: String((st.video && st.video.objectid) || '').slice(0, 12),
+                error: mediaErr.error, networkState: mediaErr.networkState,
+                attempts: mediaErr.attempts,
+                hint: '媒体地址失效 / 防盗链拦了 / 需要重新进节取签名；不是脚本逻辑问题',
+              });
+              this.stop('video_task_unreachable');
+              return this._ret('VIDEO_UNREACHABLE');
+            }
             logger.warn('PLAYING_CHECK', '视频无法恢复播放，计入失败', {
               section: this._currentTitle, failures: this.failures,
+              unstartable: mediaErr.attempts,
             });
-            return { progress: false, outcome: 'VIDEO_STALLED' };
+            return this._ret('VIDEO_STALLED');
           }
-          return { progress: true, outcome: 'RESUME_PENDING' };
+          /* ★ D-099：这里原先是 `progress: true`，**这是错的，而且是致命的错**。
+             run.js 看到 progress:true 就做 `machine.failures = 0`（run.js:337-340），
+             于是「点播放→没起来（本拍 PENDING）→下一拍确认没动（+1 失败）」这个交替里，
+             每两拍就把上一拍的失败清零 → `failures >= maxConsecutiveFailures` **永不成立**
+             → `consecutiveNonProgress` 也被清零 → 两道防呆全部失效，
+             表现就是「日志一直说在恢复播放，视频一直不动」，只能等 12 小时兜底。
+             真机上这就是「点了播放但屏幕不动」的那类投诉。
+             等待元数据不是进展：progress 必须是 false。 */
+          return this._ret('RESUME_PENDING');
         }
         /* ★ 2026-11-22：失败分支原来只打 {layer: r.layer || 0}，把真正的 reason 吞了
            （失败时 r 没有 layer 字段，恒定输出 0），外部无法定位是命中失败/视口外/跨域。
@@ -985,7 +1277,7 @@ class LearnMachine {
           rect: (r && r.rect) || null,
         });
         this.failures += 1;
-        return { progress: false, outcome: 'RESUME_FAIL' };
+        return this._ret('RESUME_FAIL');
       }
       /* ★ 2026-10-29：视频确实在走 ⇒ 登记为「本次运行启动过」。
          之前只在上面的补登记分支加了，这里再兜一层：
@@ -1005,12 +1297,25 @@ class LearnMachine {
          这时超星不会自己换签名，必须重新加载页面。 */
       if (this._progressStalled(st.video)) {
         const fixed = await this.reloadForFreshVideo();
-        if (fixed) return { progress: true, outcome: 'VIDEO_RELOADED' };
+        if (fixed) return this._ret('VIDEO_RELOADED');
         this.failures += 1;
+        /* ★ D-099：停滞（paused=false 但 currentTime 不动）同样可能是媒体硬错。
+           同一本账：硬错 → 记到 objectid；够 3 次 → 带名字停机。 */
+        const mediaErr2 = this._noteMediaError(st.video);
+        if (mediaErr2.hard && mediaErr2.attempts >= 3) {
+          logger.error('PLAYING_CHECK', '同一个视频 3 次停滞且媒体硬错，停机（video_task_unreachable）', {
+            section: this._currentTitle,
+            objectid: String((st.video && st.video.objectid) || '').slice(0, 12),
+            error: mediaErr2.error, networkState: mediaErr2.networkState,
+            attempts: mediaErr2.attempts, failures: this.failures,
+          });
+          this.stop('video_task_unreachable');
+          return this._ret('VIDEO_UNREACHABLE');
+        }
         logger.warn('PLAYING_CHECK', '进度停滞且重载后仍未恢复，计入失败', {
-          section: this._currentTitle, failures: this.failures,
+          section: this._currentTitle, failures: this.failures, unstartable: mediaErr2.attempts,
         });
-        return { progress: false, outcome: 'VIDEO_STALLED' };
+        return this._ret('VIDEO_STALLED');
       }
       /* ★ D-076：本节「在播但毫无进展」的兜底上限。
          实测再现（复现包 R9 的另一种形态）：video.found=true、paused=false，
@@ -1051,10 +1356,10 @@ class LearnMachine {
             : '元数据正常但 currentTime 长时间不动：可能卡缓冲 / 源失效 / 播放器假死',
         });
         this.stop('section_stuck');
-        return { progress: false, outcome: 'SECTION_STUCK' };
+        return this._ret('SECTION_STUCK');
       }
       await humanize.pollDelay(); // 轮询节流：播放期间按 CONFIG 节奏休眠，避免热循环
-      return { progress: true, outcome: 'PLAYING' };
+      return this._ret('PLAYING');
     }
 
     /* —— 无视频：先等待加载，超过阈值按非视频任务点跳过（P3 变体）—— */
@@ -1066,7 +1371,7 @@ class LearnMachine {
          纯等下去只会撞「连续 9 轮无进展」的防呆。等一半时主动重载当前节页面，等同人工刷新。 */
       await this._kickReloadIfNoTasks();
       await humanize.pollDelay();
-      return { progress: false, outcome: 'WAIT_LOAD' };
+      return this._ret('WAIT_LOAD');
     }
     if (!this._videoSeenThisSection) {
       /* ★ 2026-10-31：从「硬编码跳过」改成「查任务点注册表」（扩展点 E1）。
@@ -1118,12 +1423,12 @@ class LearnMachine {
       if (decision.action === 'wait') {
         /* handler 认为还要等（异步加载的文档常见） */
         await humanize.pollDelay();
-        return { progress: true, outcome: 'TASKPOINT_WAIT' };
+        return this._ret('TASKPOINT_WAIT');
       }
-      this._countSectionOutcome();  /* D-073 唯一出口（原 sectionsSkipped += 1） */
+        /* D-073 唯一出口（原 sectionsSkipped += 1） */
       this._videoSeenThisSection = true; // 防重复跳过
       this.failures = 0;                 // 跳过是有效进展
-      return this.advanceSection(st);
+      return this.advanceSection(st, { by: 'taskpoint-unsupported', note: '任务点类型不支持（文档/讨论等），已知边界' });
     }
 
     /* —— 视频曾经出现又消失：★ D-073 要区分三种情形，不能一律当异常 —— */
@@ -1135,7 +1440,9 @@ class LearnMachine {
         });
       });
       await humanize.pollDelay();   /* ★ D-074：原来漏了，40ms 一圈 */
-      return { progress: true, outcome: 'CARD_SWITCH_SETTLE' };
+      /* ★ D-099：切卡后的「等渲染稳定」是等待，不是进展。progress:true 会让
+         run.js 把 failures 清零（见 RESUME_PENDING 那条注释）→ 真失败被掩盖。 */
+      return this._ret('CARD_SWITCH_SETTLE');
     }
     /* (b) 当前卡本来就没有目标视频（如「教学课件」卡）：不是异常 */
     if (this._currentCardHasNoTargetVideo(st)) {
@@ -1151,6 +1458,65 @@ class LearnMachine {
           cards: this._cardScan ? this._cardScan.size : 0,
         });
       });
+
+      /* ★★ D-088：**没有视频 ≠ 没事可做**。
+         2026-12-03 真机：10.2「推动构建新型国际关系」整节只有课件类任务点，没有视频。
+         旧代码在上面那行日志之后一路等到 182,949ms，判 section_stuck 停机 ——
+         一节没视频的课，把整轮跑废了，而且日志只说「结不了论」，看不出卡在 PPT 上。
+         正确做法：先问「这一节的任务点是不是都完成了」，再决定切节 / 去做 / 说清卡在哪。 */
+      const sec = this._sectionTaskDone(st);
+      if (sec.ok && sec.done === true) {
+        logger.info('ADVANCE', '本节所有任务点均已完成（D-088：逐任务点判）', {
+          title: this._currentTitle, total: sec.total, finishedCount: sec.finishedCount,
+          kinds: sec.kinds || [],
+        });
+        /* ★ D-091：按「本节有没有媒体」分两个来源记账。
+           纯文档节（ppt/book/document）的绿标是平台记账后才写的，没有「提前标绿」的污染，
+           所以按 PLATFORM_INDEX 记 → 收尾算「平台确认已完成」，不再被打成「未验证」。
+           含媒体的节仍走 DOM 档（要 ended / progress 旁证）—— D-085 的教训不能忘。 */
+        
+        this.failures = 0;
+        this._resetSectionWait();
+        return this.advanceSection(st, { by: this._sectionOutcomeSource(sec), note: 'D-088：每个任务点各自完成', kinds: sec.kinds || [] });
+      }
+      if (sec.ok && sec.done === false && Array.isArray(sec.pendingKinds) && sec.pendingKinds.length) {
+        /* 还没做完的都不是视频 —— 是 PPT / 书籍 / 课件这类。
+           先试着把它们做掉（翻页/翻到底），做不动就明确停机说清卡在哪，
+           绝不再用含糊的 section_stuck 把「没视频」当成「没活干」。 */
+        const nonMedia = await this._tryFinishNonMediaTasks(st, sec);
+        if (nonMedia.acted) return this._ret('NON_MEDIA_PROGRESS');
+        /* ★★ D-092：**等待 ≠ 没事**。D-089 在文档闸门上踩过这个坑（节流窗口 return null
+           被上层读成「没有文档要处理」→ 照样切节），这里原来同样把「还在等平台记账」
+           返回成 false，然后一路走到 _noteSectionWait() 判 section_stuck_non_media 停机。
+           现在显式区分三态：动过手 / 还在等 / 次数用尽。 */
+        if (nonMedia.waiting) {
+          this._logThrottled('non_media_waiting', 15000, () => {
+            logger.info('ADVANCE', '非视频任务点：本轮在节流窗口内等平台记账（本拍不判停机）', {
+              title: this._currentTitle,
+              pendingKinds: sec.pendingKinds,
+              attempt: nonMedia.tries, maxAttempts: nonMedia.max,
+              note: '等待 ≠ 没事；等满 maxAttempts 仍不绿才停机',
+            });
+          });
+          /* ★ D-099：同上，「等平台记账」不是进展。用 waiting 标记，让 run.js
+             走「有意等待」分支（清零无进展计数、**不动** failures、有专用上限）。 */
+          return this._ret('NON_MEDIA_WAITING');
+        }
+
+        if (this._noteSectionWait()) {
+          logger.error('ADVANCE', '本节卡在非视频任务点，停机（section_stuck_non_media）', {
+            title: this._currentTitle,
+            pendingKinds: sec.pendingKinds,
+            pendingObjectIds: sec.pendingObjectIds,
+            finishedCount: sec.finishedCount,
+            total: sec.total,
+            note: '这些任务点不是视频（' + sec.pendingKinds.join('/') + '），当前没有可靠办法自动完成；'
+                + '以前的版本会把整节当完成跳过 —— 那正是 22 节静默空跑的来源，所以现在宁可停机',
+          });
+          this.stop('section_stuck_non_media');
+          return this._ret('SECTION_STUCK_NON_MEDIA');
+        }
+      }
       /* ★ D-078：先把「结不了论」的现场拍下来（否则复现包是空的） */
       this._maybeProactiveSnapshot(st);
       /* 等待上限：宁可停，也不无限空转（复测 1.5 曾 1240 条 / 6 分 50 秒） */
@@ -1161,15 +1527,15 @@ class LearnMachine {
           cards: this._cardScan ? this._cardScan.size : 0,
         });
         this.stop('section_stuck');
-        return { progress: false, outcome: 'SECTION_STUCK' };
+        return this._ret('SECTION_STUCK');
       }
       await humanize.pollDelay();   /* ★ D-074：原来漏了 */
-      return { progress: true, outcome: 'CARD_NO_TARGET_VIDEO' };
+      return this._ret('CARD_NO_TARGET_VIDEO');
     }
     /* (c) 真的异常 */
     this.failures += 1;
     logger.warn('PLAYING_CHECK', '视频元素消失', { failures: this.failures });
-    return { progress: false, outcome: 'VIDEO_GONE' };
+    return this._ret('VIDEO_GONE');
   }
 
   /**
@@ -1370,7 +1736,14 @@ class LearnMachine {
       };
       /* 返回给测试/调用方；日志按「同一节」节流，返回值不节流。 */
       this._quizDecision = payload;
-      const key = String(this._currentTitle || '') + '|' + String(chapter || '') + '|' + String(this._currentChapterIdValue || '');
+      /* ★ D-084 修：节流键必须带上 `decision`。
+         本方法现在会被调两次（tick 第一拍 + 视频播完那一刻），而**决策本身可能变**：
+         第一拍页面上还没渲染出测验标签（no-quiz-tab），播完时标签出现了（will-open-tab）。
+         原键只看「节」，于是第二次的真实变化被节流吞掉 —— 又变成「看见的是旧决策」，
+         等于把刚接上的可证伪性重新堵死。带 decision 后：同节同决策不重复，
+         决策一变必打一条。 */
+      const key = String(this._currentTitle || '') + '|' + String(chapter || '') + '|' + String(this._currentChapterIdValue || '')
+        + '|' + String((payload && payload.decision) || '');
       if (this._quizDecisionKey !== key) {
         this._quizDecisionKey = key;
         logger.info('QUIZTAB', '章节测验决策（D-083：区分「没标签」与「没走到」）', payload);
@@ -1602,7 +1975,7 @@ class LearnMachine {
   handleVideoQuiz(st) {
     return Promise.resolve().then(async () => {
       const vq = st.videoQuiz;
-      if (!vq || !vq.present) return { progress: false, outcome: 'VIDEO_QUIZ_NONE' };
+      if (!vq || !vq.present) return this._ret('VIDEO_QUIZ_NONE');
       const frameId = vq.frameId;
       const duration = Number(st.video && st.video.duration) || 0;
       const currentTime = Number(st.video && st.video.currentTime) || 0;
@@ -1681,19 +2054,19 @@ class LearnMachine {
       if (!optCount) {
         logger.warn('QUIZ', '随堂题没有可读选项，停止', { title: (vq.title || '').slice(0, 40) });
         this.stop('video_quiz_no_options');
-        return { progress: false, outcome: 'VIDEO_QUIZ_NO_OPTIONS' };
+        return this._ret('VIDEO_QUIZ_NO_OPTIONS');
       }
       if (vq.wrongBack) {
         logger.warn('QUIZ', '随堂题答错且要求回看，停止盲试（避免回看惩罚）', {
           panelText: String(vq.panelText || '').slice(0, 100),
         });
         this.stop('video_quiz_review_required');
-        return { progress: false, outcome: 'VIDEO_QUIZ_REVIEW_REQUIRED' };
+        return this._ret('VIDEO_QUIZ_REVIEW_REQUIRED');
       }
       if (typeof vq.remaining === 'number' && vq.remaining <= 0) {
         logger.warn('QUIZ', '随堂题剩余次数已用尽，停止', { remaining: vq.remaining });
         this.stop('video_quiz_no_attempts_left');
-        return { progress: false, outcome: 'VIDEO_QUIZ_NO_ATTEMPTS' };
+        return this._ret('VIDEO_QUIZ_NO_ATTEMPTS');
       }
 
       // 已答对：直接点「继续」
@@ -1701,7 +2074,7 @@ class LearnMachine {
         logger.info('QUIZ', '随堂题已答对，点「继续」恢复播放', { eventIds });
         await this.clickFound(frameId, 'videoQuizContinue');
         this._videoProgressTicks = 0;
-        return { progress: true, outcome: 'VIDEO_QUIZ_CONTINUED' };
+        return this._ret('VIDEO_QUIZ_CONTINUED');
       }
 
       /* 盲试：按顺序尝试没试过的选项。每轮都重新读真实反馈。 */
@@ -1742,7 +2115,7 @@ class LearnMachine {
           logger.info('QUIZ', '提交后弹题消失，视为已通过');
           this.counters.quizzesAnswered += 1;   // 随堂题已答（计入统计）
           this._videoQuizTried = null; this._videoQuizKey = null; this._videoQuizAiForKey = null;
-          return { progress: true, outcome: 'VIDEO_QUIZ_PASSED' };
+          return this._ret('VIDEO_QUIZ_PASSED');
         }
         if (fb.correct || fb.continueVisible) {
           logger.info('QUIZ', '随堂题答对了，点「继续」恢复播放', { option: i });
@@ -1750,24 +2123,24 @@ class LearnMachine {
           this.counters.quizzesAnswered += 1;   // 随堂题已答（计入统计）
           this._videoQuizTried = null; this._videoQuizKey = null; this._videoQuizAiForKey = null;
           this._videoProgressTicks = 0;
-          return { progress: true, outcome: 'VIDEO_QUIZ_CORRECT' };
+          return this._ret('VIDEO_QUIZ_CORRECT');
         }
         if (fb.wrongBack) {
           logger.warn('QUIZ', '答错且要求回看，停止盲试', { option: i, panelText: String(fb.panelText || '').slice(0, 80) });
           this.stop('video_quiz_review_required');
-          return { progress: false, outcome: 'VIDEO_QUIZ_REVIEW_REQUIRED' };
+          return this._ret('VIDEO_QUIZ_REVIEW_REQUIRED');
         }
         if (typeof fb.remaining === 'number' && fb.remaining <= 0) {
           logger.warn('QUIZ', '剩余次数用尽，停止盲试', { option: i });
           this.stop('video_quiz_no_attempts_left');
-          return { progress: false, outcome: 'VIDEO_QUIZ_NO_ATTEMPTS' };
+          return this._ret('VIDEO_QUIZ_NO_ATTEMPTS');
         }
         logger.info('QUIZ', '答错了，换下一个选项继续试', { option: i, remaining: fb.remaining });
       }
 
       logger.warn('QUIZ', '所有选项都试过仍未答对，转人工', { title: qkey.slice(0, 40) });
       this.stop('video_quiz_exhausted');
-      return { progress: false, outcome: 'VIDEO_QUIZ_EXHAUSTED' };
+      return this._ret('VIDEO_QUIZ_EXHAUSTED');
 
     });
   }
@@ -1785,7 +2158,7 @@ class LearnMachine {
   handleQuiz(st) {
     return Promise.resolve().then(async () => {
       const q = st && st.quiz;
-      if (!q || !q.present) return { progress: false, outcome: 'QUIZ_NONE' };
+      if (!q || !q.present) return this._ret('QUIZ_NONE');
       const blocks = q.blocks || [];
       const isWorkPage = q.kind === 'chapter_work' || blocks.length > 0;
       /* 本章测验本轮已作答/已保存过 → 不再答第二遍（只针对作业页，随堂弹题不走这条）。
@@ -1794,7 +2167,7 @@ class LearnMachine {
         const chapterKey = this.currentChapterTitle(st);
         if (this._quizFilledFor && this._quizFilledFor === chapterKey) {
           this._quizTabDoneFor = chapterKey;
-          return { progress: true, outcome: 'QUIZ_ALREADY_HANDLED' };
+          return this._ret('QUIZ_ALREADY_HANDLED');
         }
       }
       /* 作业页（章节测验）走配置策略：save / submit / none / skip。
@@ -1815,6 +2188,39 @@ class LearnMachine {
         quizMode = 'skip';
       }
       if (quizMode === 'skip' || quizMode === 'manual') {
+        /* ★★ D-115：**「跳过测验」不是「本节结束」的判决书** ★★
+           2026-12-05 真机（11.3 推进新时代党的自我革命）：
+             09:01:38.006 [WAIT_LOAD] 新节视频已就绪 duration=119.9
+             09:01:38.082 [ADVANCE]   页内绿标与目录矛盾：不跳过，继续播（D-085）
+             09:01:38.087 [QUIZ]      章节测验：按安全策略跳过
+             09:01:38.087 [ADVANCE]   本节结算：本次没播过 → skipped+1（by chapter-quiz-skipped）
+           119.9 秒的视频已加载、5 毫秒前刚被判「继续播」——一帧都没播，整轮就停机了。
+           病根：这个出口**绕过了 D-088 的整节闸门**（正常出口在 L1454 / L3153 都要问
+           `_sectionTaskDone`），于是「视频还欠着」被测验跳过顺手判成了「本节结束」。
+
+           现在：先问闸门（_sectionExitGate），不通过就**不切节、不记账、不置
+           _videoSeenThisSection**，返回 null 让 tick 继续走视频/文档路径（D-085 / D-089
+           那套「继续播」逻辑原样生效）。
+           注意：这里**不接管**题目事件（emitDetectedQuestions 在闸门之后才调用），
+           否则每拍都会重复记一遍同一批题。 */
+        if (isWorkPage) {
+          const gate = this._sectionExitGate(st);
+          if (!gate.ok) {
+            this._logThrottled('d115_quiz_skip_deferred', 15000, () => {
+              logger.info('QUIZ', 'D-115 闸门：本节还有未完成的任务点，跳过测验但**不切节**（继续播）', {
+                title: this._currentTitle,
+                why: gate.by,
+                blockCount: blocks.length,
+                pendingKinds: (gate.sec && gate.sec.pendingKinds) || [],
+                finishedCount: gate.sec ? gate.sec.finishedCount : undefined,
+                total: gate.sec ? gate.sec.total : undefined,
+                mediaBy: gate.media ? gate.media.by : undefined,
+                note: '测验是「策略性留空」，视频/文档是「必须做完」；两者不能同一口径（D-088）',
+              });
+            });
+            return null;
+          }
+        }
         const eventIds = this.emitDetectedQuestions(q, {
           kind: q.kind || 'popup_quiz',
           source: q.kind === 'chapter_work' ? 'chapter_work' : 'popup',
@@ -1832,10 +2238,11 @@ class LearnMachine {
                与主人「课后题一定不要做」的要求一致。
 
            安全：只跳过，不点任何题目的选项/提交按钮。 */
-        const isChapterWork = q.kind === 'chapter_work' || blocks.length > 0;
         /* 走到这里说明 quizMode 已被判成 'skip'（要么配置显式 skip，要么不是作业页）。
-           作业页 = 章节测验，按策略跳过并切下一节；非作业页走下面的「忽略继续」。 */
-        if (isChapterWork) {
+           作业页 = 章节测验，按策略跳过并切下一节；非作业页走下面的「忽略继续」。
+           ★ D-115：判据复用上面那个 `isWorkPage`，不再重复写一遍同一个表达式 ——
+           同一件事写两遍，改一处漏一处（这正是本项目反复踩的坑）。 */
+        if (isWorkPage) {
           logger.warn('QUIZ', '章节测验：按安全策略跳过（不答题），继续下一节看视频', {
             kind: q.kind || 'unknown',
             question: (q.question || '').slice(0, 60),
@@ -1846,7 +2253,15 @@ class LearnMachine {
           // 标记本节已处理，避免 advanceSection 之后又被拉回来
           this._videoSeenThisSection = true;
           this.failures = 0;   // 跳过是有效进展
-          return this.advanceSection(st);
+          /* ★ D-101：切节前必须记账。原来 16 个 advanceSection 出口里有 8 个没记账，
+             于是「这一节去哪了」在收尾里根本查不到 —— 既不算完成也不算跳过，
+             总数字比目录少，谁也说不出少的是哪几节。
+             这里的来源是「按策略跳过记分测验」：已知边界，不是可疑失败。 */
+          
+          return this.advanceSection(st, {
+            by: 'chapter-quiz-skipped',
+            note: '章节测验按安全策略跳过（不答记分题），继续下一节',
+          });
         }
         /* ★★★ 2026-10-30 主人指令：不再因为「识别不出来」就停整轮 ★★★
            只看视频模式下遇到的是泛化弹层（不是 .TiMu 章节测验）时，
@@ -1864,10 +2279,15 @@ class LearnMachine {
           });
           this._videoSeenThisSection = true;
           this.failures = 0;
-          return this.advanceSection(st);
+          /* ★ D-101：记账（原因：弹层反复出现且无法处理 → 本节没有可推进的东西） */
+          
+          return this.advanceSection(st, {
+            by: 'no-target-task',
+            note: '弹层反复出现且无法处理，按「本节无视频可看」切节',
+          });
         }
         await humanize.pollDelay();
-        return { progress: true, outcome: 'QUIZ_IGNORED' };
+        return this._ret('QUIZ_IGNORED');
       }
 
       if (!q.parseable || !(q.options || []).length) {
@@ -1881,13 +2301,30 @@ class LearnMachine {
           this._quizIgnoreTicks = 0;
           this._videoSeenThisSection = true;
           this.failures = 0;
-          return this.advanceSection(st);
+          /* ★ D-101：题目结构解析不出来 → 我们**不知道**这节算什么，如实记未验证。
+             不能记成「不支持」（那是在替平台下结论），也不能不记（那会让总数对不上）。 */
+          
+          return this.advanceSection(st, {
+            by: 'quiz-unparsed',
+            note: '题目结构无法识别，忽略次数达上限后切节（本节完成情况未知）',
+          });
         }
         await humanize.pollDelay();
-        return { progress: true, outcome: 'QUIZ_UNCLASSIFIED_IGNORED' };
+        return this._ret('QUIZ_UNCLASSIFIED_IGNORED');
       }
       this._quizIgnoreTicks = 0;
       const useAi = !!(process.env.CX_LLM_ASK_URL || process.env.CX_LLM_MODEL);
+      /* ★ D-100（审计遗留项）：`ai.dryRun` 必须**真的**拦点击。
+         配置注释一直写着「只判定不点选」，但代码里判「用不用 AI」只看
+         CX_LLM_ASK_URL / CX_LLM_MODEL，**从来没人读 cfg.ai.dryRun** ——
+         于是 dryRun 只是写进审计日志的一个字段，记分题照样被 AI 点选。
+         口径：dryRun 仍然问 AI（干跑的价值就是记录「本来会选什么」），
+         但**不点选项、不保存、不提交**，并单独计数 quizzesDryRun。
+
+         ★ 作用域收窄到**记分页**（isWorkPage）：视频随堂弹层不记分，
+           而且不点它会把播放卡住（弹层挡住播放器）。对不记分的题按老语义
+           点首个选项关掉弹层，属于「让流程继续」，不是「替人答题」。 */
+      const dryRun = !!((this.cfg && this.cfg.ai && this.cfg.ai.dryRun) === true) && isWorkPage;
 
       /* —— 批量作答（v2，见 docs/AI-ANSWER-FRAMEWORK.md §14）——
          只在「作业页 + 有多题 + batchSize>1」时开启；任何一片失败/缺答案
@@ -1942,6 +2379,8 @@ class LearnMachine {
            见上面 1308 附近的独立路径。） */
       let answered = 0;
       let skippedNoAi = 0;
+      /* ★ D-100：干跑模式下「本来会选什么」的记录清单（只记录，不点击） */
+      const dryRunPicks = [];
       for (const blk of targets) {
         await humanize.quizThink(); // 2–5s 思考延迟，不秒选
         let pickIdx = -1;          /* -1 = 还没有可信答案，不许点 */
@@ -1998,13 +2437,24 @@ class LearnMachine {
           logger.warn('QUIZ', '弹层题无 AI 答案，按首个选项关闭弹层（不记分，旧语义）', { block: blk.i });
         }
 
+        /* ★ D-100：干跑模式 —— 答案已经拿到（或没拿到），到此为止。
+           **绝不点选**：点选就是在替人答记分题，那正是 dryRun 承诺不做的事。 */
+        if (dryRun) {
+          dryRunPicks.push({ block: blk.i, letter: pickIdx >= 0 ? String(((blk.options || [])[pickIdx] || {}).letter || '') : '', by: pickBy, idx: pickIdx });
+          logger.info('QUIZ', '干跑（dryRun）：只记录本来会选的答案，不点任何选项', {
+            block: blk.i, wouldPick: pickIdx, letter: pickIdx >= 0 ? String(((blk.options || [])[pickIdx] || {}).letter || '') : '',
+            by: pickBy, options: (blk.options || []).map((o) => o.letter),
+          });
+          continue;
+        }
+
         const pick = isWorkPage
           ? await this.clickFound(q.frameId, 'quizBlockOption', { b: blk.i, o: pickIdx })
           : await this.clickFound(q.frameId, 'quizOption', pickIdx);
         if (!pick.ok) {
           logger.warn('QUIZ', '选项点击失败，本轮跳过', { block: blk.i, reason: pick.reason, layer: 3 });
           this.failures += 1;
-          return { progress: false, outcome: 'QUIZ_PICK_FAIL' };
+          return this._ret('QUIZ_PICK_FAIL');
         }
         answered += 1;
         logger.info('QUIZ', '已选择选项', { block: blk.i, by: pickBy, note: pick.note, options: (blk.options || []).map((o) => o.letter) });
@@ -2018,7 +2468,7 @@ class LearnMachine {
         });
         this._quizFilledFor = this.currentChapterTitle(st);
         this.failures = 0;
-        return { progress: true, outcome: 'QUIZ_SUBMIT_SKIPPED_INCOMPLETE' };
+        return this._ret('QUIZ_SUBMIT_SKIPPED_INCOMPLETE');
       }
       /* 一题都没答成 → 连「保存」也不点，避免无意义的页面操作，直接切下一节
          （与 skip 策略一致：不碰页面，把题留给人工） */
@@ -2028,7 +2478,36 @@ class LearnMachine {
         });
         this._videoSeenThisSection = true;
         this.failures = 0;
-        return this.advanceSection(st);
+        /* ★ D-101：留空给人工是**策略**，不是失败；但也不能算完成 —— 记成已知边界。 */
+        
+        return this.advanceSection(st, {
+          by: 'chapter-quiz-skipped',
+          note: '测验无任何可信答案 → 整体留空给人工（未点任何按钮）',
+        });
+      }
+
+      /* ★ D-100：干跑到此为止 —— **不保存、不提交**。
+         点保存会把答案写进草稿（那也是"替人作答"的一部分），点提交更不可撤回。
+         这里只把「本来会选什么」记进日志与计数，然后按「本节已处理」继续下一节，
+         避免停在测验页空转。 */
+      if (dryRun) {
+        this.counters.quizzesDryRun = (this.counters.quizzesDryRun || 0) + 1;
+        this._quizFilledFor = this.currentChapterTitle(st);
+        this._videoSeenThisSection = true;
+        logger.info('QUIZ', '干跑（dryRun）：本节测验只做判定，未点选项/未保存/未提交', {
+          blocks: blocks.length,
+          wouldPick: dryRunPicks,
+          mode: quizMode,
+          note: '要真正作答请把 ai.dryRun 关掉（界面「干跑」开关）',
+        });
+        this.failures = 0;
+        /* ★ D-101：干跑同样是**策略**（主人明确要求只判定），记成已知边界；
+           绝不能记成「平台确认完成」—— 我们连选项都没点。 */
+        
+        return this.advanceSection(st, {
+          by: 'quiz-dry-run',
+          note: '干跑模式：只判定不点选，本节测验未作答（策略所致）',
+        });
       }
 
       /* —— 收尾：保存草稿 / 交卷 / 只填不点 —— */
@@ -2040,7 +2519,7 @@ class LearnMachine {
           answered, blocks: blocks.length,
         });
         this._quizFilledFor = this.currentChapterTitle(st);
-        return { progress: true, outcome: 'QUIZ_FILLED_ONLY' };
+        return this._ret('QUIZ_FILLED_ONLY');
       }
 
       if (quizMode === 'save') {
@@ -2055,7 +2534,7 @@ class LearnMachine {
           this.counters.quizzesSaved = (this.counters.quizzesSaved || 0) + 1;
           this._quizFilledFor = this.currentChapterTitle(st);
           this.failures = 0;
-          return { progress: true, outcome: 'QUIZ_SAVED_NO_BUTTON' };
+          return this._ret('QUIZ_SAVED_NO_BUTTON');
         }
         /* 保存结果校验：超星可能弹一个小提示，也可能静默。这里只等页面稳定后复核，
            不把「没看到提示」当成失败。 */
@@ -2071,7 +2550,13 @@ class LearnMachine {
         });
         /* 保存不改任务点完成状态，本节仍算未完成；但继续停在测验页只会空转，
            所以按「已处理」切到下一节继续看视频（旧跳过逻辑同此处理）。 */
-        return this.advanceSection(st);
+        /* ★ D-101：草稿保存 = 答案进了草稿但没交卷，**本节不算完成**。
+           必须记账，否则这节在收尾里凭空消失（这正是「总对不上」的由来）。 */
+        
+        return this.advanceSection(st, {
+          by: 'quiz-saved-draft',
+          note: '测验已存草稿未交卷（按配置不提交），本节仍未完成',
+        });
       }
 
       /* —— 提交（quizMode === 'submit'，仅在明确开启时走这里）—— */
@@ -2091,11 +2576,11 @@ class LearnMachine {
         }
         this.counters.quizzesAnswered += 1;
         logger.info('QUIZ', '已提交（若出现确认框，下一轮 P0 分支处理）', { submitText: sub.text, answered, blocks: blocks.length });
-        return { progress: true, outcome: 'QUIZ_ANSWERED' };
+        return this._ret('QUIZ_ANSWERED');
       }
       logger.warn('QUIZ', '提交按钮点击失败', { reason: sub.reason, answered });
       this.failures += 1;
-      return { progress: false, outcome: 'QUIZ_SUBMIT_FAIL' };
+      return this._ret('QUIZ_SUBMIT_FAIL');
     });
   }
 
@@ -2506,9 +2991,675 @@ class LearnMachine {
       tasks: (inv && Array.isArray(inv.tasks)) ? inv.tasks : [],
       currentChapterId: cur && cur.chapterId ? String(cur.chapterId) : '',
       tocItem: cur,
+      /* ★ D-085：把播放器状态交给判据 —— 页内绿标可以被「目录说未完成 + 进度低得离谱」否决。 */
+      video: (st && st.video) || null,
+      progressDoneRatio: (this.cfg && this.cfg.video) ? this.cfg.video.progressDoneRatio : 98.5,
+      greenVetoMinProgress: (this.cfg && this.cfg.safety) ? this.cfg.safety.greenVetoMinProgress : 30,
     });
-    if (!r.done) return { ok: false, by: r.by };
-    return { ok: true, by: r.by, count: r.count, unfinish: r.unfinish, total: cur ? cur.taskTotal : undefined };
+    if (r.by === 'page-done-vetoed-by-toc') {
+      /* ★ D-085：矛盾必须可见。旧实现在这里完全静默，用户看到的是「22 节全跳过、0 错误」。 */
+      const key = String(this._currentTitle || '') + '|' + String(cur && cur.chapterId ? cur.chapterId : '');
+      if (this._greenVetoKey !== key) {
+        this._greenVetoKey = key;
+        logger.warn('ADVANCE', '页内绿标与目录矛盾：不跳过，继续播（D-085）', {
+          title: this._currentTitle,
+          tocUnfinish: r.unfinish,
+          progress: r.progress,
+          needProgress: r.needProgress,
+          note: '任务点带 ans-job-finished，但目录说本节仍有未完成任务、播放器进度停在低位 → 判定为假绿',
+        });
+      }
+    }
+    /* ★ D-086（A）：把「冲突」一起带出去，别让它在 judge 里就断掉。
+       conflicts 说明「有证据说完成、也有证据说没完成」，上层要记账、要打日志。 */
+    if (!r.done) {
+      return {
+        ok: false,
+        by: r.by,
+        vetoed: r.by === 'page-done-vetoed-by-toc',
+        conflicts: r.vetoedBy
+          ? [{ by: r.vetoedBy, tier: Evidence.tierOf(r.vetoedBy), says: 'done', overriddenBy: 'toc-index', detail: { unfinish: r.unfinish, progress: r.progress } }]
+          : [],
+      };
+    }
+    /* ★ D-088：媒体这块完成了 —— 至于「整节能不能过」由 _sectionTaskDone 单独判，
+       两件事分开，避免「视频真看完了却因为同节还有个没做的 PPT 被推着重播」。 */
+    return { ok: true, by: r.by, count: r.count, unfinish: r.unfinish, total: cur ? cur.taskTotal : undefined, conflicts: [] };
+  }
+
+  /**
+   * ★★ D-088：「本节能不能算过」—— 逐任务点判（含 PPT / 书籍 / 视频）。
+   *
+   * 【和 _videoTaskDone 的分工】
+   *   _videoTaskDone   答「媒体还要不要继续播」（视频完了就别重播，D-073）
+   *   _sectionTaskDone 答「能不能切下一节」（所有可自动完成的任务点都完成了才算）
+   *   以前只有一个函数，于是一改就互相打脸：要么把没做的 PPT 当完成跳过，
+   *   要么把真看完的视频判成没完成、推着重播。2026-12-03 拆开。
+   */
+  _sectionTaskDone(st) {
+    const EMPTY = { ok: false, done: false, by: 'no-inventory', total: 0, finishedCount: 0, pendingKinds: [] };
+    try {
+      const cur = this._currentTocItem(st);
+      const inv = this._lastInventory;
+      const tasks = (inv && Array.isArray(inv.tasks)) ? inv.tasks : [];
+      const r = sectionTaskDone(tasks, cur && cur.chapterId ? String(cur.chapterId) : '');
+      return (r && typeof r === 'object') ? r : EMPTY;
+    } catch (_) { return EMPTY; }
+  }
+
+  /**
+   * ★★ D-115：「章节测验按策略跳过」这一步，能不能真的把本节判结束？
+   *
+   * 【为什么要有这道闸门】
+   *   2026-12-05 真机 11.3：视频 119.9s 已加载、5ms 前刚被判「不跳过，继续播」，
+   *   接着测验跳过这条出口直接把整节结算成 skipped 并停机 —— 一帧没播。
+   *   正常出口（L1454 / L3153）都要先问 `_sectionTaskDone`（D-088），唯独这条出口绕过了。
+   *
+   * 【判据（按硬度排序，先硬后软）】
+   *   1. 目录整节标完成且无待办（`_currentSectionDone`）→ 平台自己的结论，放行
+   *   2. 任务点清单读不到 → **不猜**：沿用旧行为放行，但打一条明确的痕（可证伪）
+   *   3. 清单说「都完成了」→ 放行；若本节含媒体，再用 `_videoTaskDone` 复核一遍
+   *      （D-085：页内绿标可能是假绿，必须让目录/进度否决它）
+   *   4. 清单说「还有没完成的」→ **拦住**
+   *
+   * 【为什么不把 quiz 塞进 AUTO_KINDS】
+   *   D-088 已写明那会造出 D-074 的「永远差一个」死循环：
+   *   测验是「策略性留空」，视频/文档是「必须做完」，两者不能同一口径。
+   *
+   * @returns {{ok:boolean, by:string, sec?:object, media?:object}}
+   */
+  _sectionExitGate(st) {
+    let sec = null;
+    try {
+      sec = this._sectionTaskDone(st);
+      if (this._currentSectionDone(st)) return { ok: true, by: 'toc-section-done', sec };
+
+      if (!(sec && sec.ok === true)) {
+        this._logThrottled('d115_no_inventory', 20000, () => {
+          logger.warn('QUIZ', 'D-115：本节任务点清单读不到，无法判定能否切节 —— 沿用旧策略（跳过测验并切节）', {
+            section: this._currentTitle,
+            by: sec && sec.by,
+            note: '读不到 ≠ 做完了；这条日志就是「当时没证据」的留痕，事后可对照目录核验',
+          });
+        });
+        return { ok: true, by: 'no-inventory', sec };
+      }
+
+      if (sec.done === true) {
+        const kinds = Array.isArray(sec.kinds) ? sec.kinds : [];
+        const hasMedia = kinds.some((k) => ['video', 'audio', 'live'].indexOf(String(k)) >= 0);
+        if (hasMedia) {
+          const media = this._videoTaskDone(st);
+          if (media.ok !== true) return { ok: false, by: 'media-not-done', sec, media };
+        }
+        return { ok: true, by: 'all-taskpoints-finished', sec };
+      }
+
+      /* ★★ D-119：清单说"还有任务点没完成"，但剩下的可能**全是策略性留空的章节测验**。
+         `sectionTaskDone()` 只统计 AUTO_KINDS（不含 quiz），所以这种节永远 done:false，
+         而 pendingKinds 里又看不到 quiz —— 于是引擎会把账算到文档头上，空转 5 轮后
+         用 `doc_task_unfinished` 停掉整门课（12-05 真机 11.3 就是这样）。
+         判据只认服务端：目录 unfinish ≤ 带「任务点未完成」标签的 quiz 数，
+         且没有任何非测验任务点被服务端标为未完成。 */
+      const quizOnly = this._quizOnlyRemainder(st);
+      /* ★★ 守卫（Issue #2 之后加的）：只有「按策略**不做**测验」才允许用这个出口收尾。
+         若主人把 `chapterQuiz` 设成 `save` / `submit`（开着 AI 答题），测验是**要做的**，
+         此时放行 = 把本应作答的测验一起吞掉 —— 那正是 Issue #2 报的
+         「测验结构性不可达」。所以这里只在 skip 时生效，别的策略一律沿用旧行为。 */
+      if (quizOnly.only && this._chapterQuizMode() !== 'skip') {
+        return { ok: false, by: 'quiz-pending-not-skipped', sec, quizOnly };
+      }
+      if (quizOnly.only) {
+        this._logThrottled('d119_quiz_only_exit', 20000, () => {
+          logger.info('QUIZ', 'D-119：本节只剩章节测验（策略性留空），不再为它重试文档/媒体', {
+            section: this._currentTitle,
+            tocUnfinish: quizOnly.unfinish,
+            quizLabeled: quizOnly.quizLabeled,
+            note: '测验按安全策略不自动作答；这一节会以 skipped 记账，不会算成 completed',
+          });
+        });
+        return { ok: true, by: 'chapter-quiz-policy', sec };
+      }
+      return { ok: false, by: 'taskpoints-unfinished', sec };
+    } catch (_) {
+      /* 闸门自己出错时不许把整轮卡死：按旧行为放行（与 ok:false 的「读不到」同口径）。 */
+      return { ok: true, by: 'gate-error', sec };
+    }
+  }
+
+  /**
+   * ★ D-091：「每个任务点都完成」该按哪个来源记账。
+   *
+   *   all-doc-taskpoints-finished  本节一个媒体任务点都没有（ppt/book/document 为主）
+   *                               → 平台记账档（tier 2），收尾算「平台确认已完成」
+   *   all-taskpoints-finished      含 video/audio/live → 仍按 DOM 档，需旁证
+   *
+   * 【为什么不是一律升级】
+   *   媒体的 ans-job-finished 有「播到 86% 就提前标绿」的历史（D-085 真机事故）。
+   *   文档没有这个问题：它只有「点开 + 拉到底」之后平台才写绿（D-089 实测 ~2s 生效）。
+   *   混在一起升级 = 把 D-085 的保护撤掉，所以按 kinds 分开。
+   */
+  _sectionOutcomeSource(sec) {
+    const MEDIA = ['video', 'audio', 'live'];
+    const kinds = Array.isArray(sec && sec.kinds) ? sec.kinds : [];
+    const hasMedia = kinds.some((k) => MEDIA.indexOf(String(k)) >= 0);
+    return hasMedia ? 'all-taskpoints-finished' : 'all-doc-taskpoints-finished';
+  }
+
+  /**
+   * ★★ D-119：本节剩下的任务点，是不是**只有"策略性留空"的章节测验**？
+   *
+   * 【这一条修的是什么】
+   *   2026-12-05 真机 11.3 收尾：引擎读到 `pendingKinds:['ppt']`，于是认认真真去滚
+   *   PDF 阅读器，滚了 5 轮（约 70 秒）都没能让它变绿，最后以
+   *   `doc_task_unfinished`（"文档类任务点没做完"）把**整门课**停掉。
+   *   主人的判断是：这份 PDF 早就是完成的，本节真正欠的是**章节测验**。
+   *
+   *   为什么引擎看不出来：`judge.sectionTaskDone()` 只统计 `AUTO_KINDS`
+   *   （video/audio/ppt/book/document），quiz **故意不在里面**（D-088/D-074：
+   *   把 quiz 当自动任务会造出"永远差一个"死循环）。于是"只剩测验"
+   *   在它眼里等于"还有任务点没完成"，而 `pendingKinds` 里又永远看不到 quiz ——
+   *   归因就必然错到文档头上。
+   *
+   * 【判据：只认服务端自己的说法，不猜】
+   *   1. `jobUnfinishCount`（目录里那一节的服务端剩余数）必须 > 0 ——
+   *      它才是"本节还欠几个任务点"的唯一权威口径（D-085 的教训：页内绿标会撒谎）。
+   *   2. quiz 任务点必须带服务端标签 `任务点未完成` —— 这条是**正证据**，
+   *      证明"测验确实被计入本节的未完成数"。
+   *      不认这条会翻车：有的课程测验不计入（历史样本），有的计入（这门课）。
+   *      只看数量会在这两类之间张冠李戴。
+   *   3. 服务端剩余数 ≤ 带标签的 quiz 数 —— 说明剩余的全部任务点都能被测验解释完。
+   *
+   * 【为什么必须要求"带标签"】
+   *   若某课程不计入测验，`jobUnfinishCount` 剩余的是真·文档，而 quiz 恰好也
+   *   未完成且带标签 → 条件 3 会被"巧合"满足，于是把真欠账放过去。
+   *   所以再加一条保守约束：**文档/媒体类里不许有带 `任务点未完成` 标签的**。
+   *   服务端明确标了某份文档没读完，就不许被测验顶包。
+   *
+   * @returns {{only:boolean, unfinish?:number, quizLabeled?:number, blockedBy?:string}}
+   */
+  _quizOnlyRemainder(st) {
+    const NO = { only: false };
+    try {
+      const cur = this._currentTocItem(st) || {};
+      const unfinish = Number(cur.unfinish);
+      if (!isFinite(unfinish) || unfinish <= 0) return Object.assign({}, NO, { blockedBy: 'no-unfinish-count' });
+
+      const inv = this._lastInventory;
+      const tasks = (inv && Array.isArray(inv.tasks)) ? inv.tasks : [];
+      if (!tasks.length) return Object.assign({}, NO, { blockedBy: 'no-inventory' });
+
+      const LABEL = /未完成/;
+      const isQuiz = (t) => String((t && t.kind) || '') === 'quiz';
+      /* ★ 字段名是 `label`（selectors.js L1444 `label: label.slice(0,24)`），不是 `iconLabel`
+         —— `iconLabel` 只存在于另一处 cardDom 快照里。2026-12-05 真机复验时就是读错这个字段名，
+         导致判据永远拿不到「任务点未完成」，D-119 一次都没触发。兼容读两个名字。 */
+      const labelOf = (t) => String((t && (t.label || t.iconLabel)) || '');
+      /* 服务端明确说"这份没读完"的非测验任务点 → 不许被测验顶包 */
+      const labeledNonQuiz = tasks.filter((t) => t && !isQuiz(t) && LABEL.test(labelOf(t)));
+      const quizLabeled = tasks.filter((t) => isQuiz(t) && LABEL.test(labelOf(t)));
+
+      if (labeledNonQuiz.length) {
+        return { only: false, unfinish, quizLabeled: quizLabeled.length, blockedBy: 'labeled-non-quiz-pending' };
+      }
+      if (!quizLabeled.length) {
+        return { only: false, unfinish, quizLabeled: 0, blockedBy: 'no-labeled-quiz' };
+      }
+      /* ★ 收紧：要求「服务端剩余数 **恰好等于** 带未完成标签的项数」。
+         用「≤」会在「服务端把某项算作未完成、但页面上没有任何标签」时误判成 quiz-only，
+         于是放掉真欠账。用「===」时那种情况直接不成立（保守：沿用旧行为，继续重试）。
+         D-088 还记着另一个样本的教训：某些课的 label 是常量「任务点已完成」，
+         这时本判据根本拿不到「未完成」，一律不触发 —— 安全方向。 */
+      const labeledAll = tasks.filter((t) => t && LABEL.test(labelOf(t)));
+      if (unfinish !== labeledAll.length) {
+        return { only: false, unfinish, quizLabeled: quizLabeled.length, labeledAll: labeledAll.length, blockedBy: 'unfinish-mismatch-labeled' };
+      }
+      if (unfinish > quizLabeled.length) {
+        return { only: false, unfinish, quizLabeled: quizLabeled.length, blockedBy: 'unfinish-exceeds-quiz' };
+      }
+      return { only: true, unfinish, quizLabeled: quizLabeled.length };
+    } catch (_) {
+      return NO;
+    }
+  }
+
+  /**
+   * ★★ D-088：把「非视频任务点」（PPT / 书籍 / 课件）往前推一步。
+   *
+   * 【为什么要做这件事】
+   *   10.2 那种节只有课件任务点。引擎原来的世界里只有视频，碰上这类节就只剩
+   *   「等」和「跳」两个选项 —— 等会空转到停机，跳会静默漏刷。两条都不行。
+   *
+   * 【做什么（保守，只读+翻页，不改数据）】
+   *   在**每个** frame 里：
+   *     · 把所有可滚动的容器滚到底（课件常靠滚动打卡）
+   *     · 点「下一页 / 下一节 / 继续」这类按钮（PDF 阅读器分页）
+   *     · 对 body 派发 End / PageDown（有些阅读器监听键盘翻页）
+   *   然后让上层重新探一次，看任务点标记有没有变绿。
+   *
+   * 【节流与止损】
+   *   同一节最多尝试 MAX 次，间隔 ≥ 20s（翻页要等平台记账，不能连点刷屏）。
+   *
+   * 【返回值三态（D-092）】
+   *   以前返回裸 boolean，于是「还在等节流窗口」与「次数用尽」长得一模一样，
+   *   上层只能当「没动作」处理 → 直接判 section_stuck_non_media 停机。
+   *   现在分开：
+   *     { acted:true }                 本轮真做了动作，值得重新探一次
+   *     { acted:false, waiting:true }  节流窗口内，还在等平台记账 —— **不许判停机**
+   *     { acted:false, exhausted:true} 次数用尽 —— 才允许往下走停机流程
+   *
+   * @returns {Promise<{acted:boolean, waiting:boolean, exhausted:boolean, tries:number, max:number}>}
+   */
+  async _tryFinishNonMediaTasks(st, sec) {
+    const NOOP = (waiting, exhausted, tries, max) => ({
+      acted: false, waiting: waiting === true, exhausted: exhausted === true,
+      tries: Number(tries) || 0, max: Number(max) || 0,
+    });
+    try {
+      const key = String((sec && sec.pendingObjectIds || []).join(',')) || String(this._currentChapterIdValue || '');
+      const now = Date.now();
+      if (this._nonMediaKey !== key) { this._nonMediaKey = key; this._nonMediaTries = 0; this._nonMediaAt = 0; }
+      const MAX = 4;
+      if (this._nonMediaTries >= MAX) return NOOP(false, true, this._nonMediaTries, MAX);
+      if (now - (this._nonMediaAt || 0) < 20000) return NOOP(true, false, this._nonMediaTries, MAX);
+
+      this._nonMediaAt = now;
+      this._nonMediaTries += 1;
+
+      const frames = await this.adapter.getFrameDocuments();
+      const expr = `(() => {
+        var acted = 0;
+        /* 1) 所有可滚动容器滚到底 */
+        try {
+          var all = document.querySelectorAll('div,section,article,main');
+          for (var i = 0; i < all.length && i < 400; i++) {
+            var el = all[i];
+            if (el.scrollHeight - el.clientHeight > 40) {
+              var before = el.scrollTop;
+              el.scrollTop = el.scrollHeight;
+              if (el.scrollTop !== before) acted++;
+            }
+          }
+        } catch (e1) {}
+        /* 2) 翻页类按钮（只认明确的文字，避免误点提交类按钮） */
+        try {
+          var btns = document.querySelectorAll('a,button,div[role=button],span[role=button]');
+          for (var j = 0; j < btns.length && j < 300; j++) {
+            var b = btns[j];
+            var t = String(b.innerText || b.getAttribute('aria-label') || '').replace(/\\\\s+/g, '');
+            if (!t || t.length > 8) continue;
+            if (!/下一页|下页|继续阅读|下一节|next|Next/.test(t)) continue;
+            var r = b.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            try { b.click(); acted++; } catch (e2) {}
+            if (acted > 6) break;
+          }
+        } catch (e3) {}
+        /* 3) 键盘翻页（部分阅读器只监听键盘） */
+        try {
+          ['End', 'PageDown'].forEach(function (k) {
+            try {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true }));
+              if (document.body) document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true }));
+              acted++;
+            } catch (e4) {}
+          });
+        } catch (e5) {}
+        return acted;
+      })()`;
+
+      let total = 0;
+      for (const f of frames) {
+        try {
+          const n = await this.adapter.evalInFrame(f.frameId, expr);
+          total += Number(n) || 0;
+        } catch (_) { /* 单帧失败不影响其它帧 */ }
+      }
+
+      logger.info('ADVANCE', '尝试推进非视频任务点（翻页/滚到底，D-088）', {
+        title: this._currentTitle,
+        pendingKinds: (sec && sec.pendingKinds) || [],
+        attempt: this._nonMediaTries,
+        maxAttempts: MAX,
+        actions: total,
+        note: '这些不是视频任务点，只能靠翻页/阅读推进；做不动会明确停机',
+      });
+      return { acted: true, waiting: false, exhausted: false, tries: this._nonMediaTries, max: MAX };
+    } catch (_) {
+      /* 异常也算「还在试」而不是「没事」——否则一次偶发异常就能把整轮判成停机。 */
+      return { acted: false, waiting: true, exhausted: false, tries: this._nonMediaTries || 0, max: 4 };
+    }
+  }
+
+  /**
+   * ★★ D-089：把本节的**文档类任务点**（PDF/PPT）做掉 —— 点开 + 拉到底。
+   *
+   * 【主人给的规则（2026-12-03 手机端实测，一句话）】
+   *   "pdf 只要点进去全部拉到底就算完成"
+   *   不需要读够时长、不需要页码计数、不需要真读内容 —— 打开并滚到末尾即可。
+   *
+   * 【为什么必须单独做这一步】
+   *   8.1 真机：视频播完（progress 100）、页面上 PDF 任务点仍挂橙点、目录 unfinish=1。
+   *   旧代码在「视频绿了」这一行直接切节 → PDF 永远没人碰 → 这一节永远结不掉。
+   *   这就是「视频确实看完了、任务点却没消失」的真正原因：卡的是 PDF，不是视频。
+   *
+   * 【做法】
+   *   1. 从探针任务点里挑出未完成的 ppt / book / document（按 objectid 定位）
+   *   2. 在 cards frame 里点开对应条目（点标题链接，不是点图标 —— 图标是装饰）
+   *   3. 找到 PDF 阅读器的滚动容器，滚到底；多页阅读器再滚两轮（渲染是异步的）
+   *   4. 每节最多尝试 MAX 次、间隔 ≥ 节流时间，避免把页面点乱
+   *   返回非 null 表示「本拍做了动作，调用方直接返回，等下一拍重新探」。
+   *
+   * @returns {Promise<null|object>} 非 null = 本拍已动过手，别再往下判
+   */
+  async _ensureDocTasksDone(st) {
+    try {
+      const sec = this._sectionTaskDone(st);
+      if (!sec || sec.ok !== true || sec.done === true) return null;
+
+      const DOC_KINDS = ['ppt', 'book', 'document'];
+      const pendingKinds = Array.isArray(sec.pendingKinds) ? sec.pendingKinds : [];
+      const docKinds = pendingKinds.filter((k) => DOC_KINDS.indexOf(k) >= 0);
+      /* 没有文档类欠账 → 不归这里管（可能是 live/audio，走原路） */
+      if (!docKinds.length) return null;
+
+      /* ★★ D-119：剩下的只有策略性留空的章节测验时，这里的"文档欠账"是**假账**
+         （页内 class 滞后于服务端，实测同一节刷新前后 2→3 个绿标来回跳）。
+         继续滚只会白烧 5 轮 ≈70 秒，最后还用一个错的理由停掉整门课。
+         交给 `_sectionExitGate` 的 `chapter-quiz-policy` 出口处理。 */
+      if (this._chapterQuizMode() === 'skip' && this._quizOnlyRemainder(st).only) {
+        this._logThrottled('d119_doc_skip_quiz_only', 20000, () => {
+          logger.info('ADVANCE', 'D-119：目录剩余任务点已能被章节测验解释完，不再滚文档', {
+            title: this._currentTitle, pendingKinds: docKinds,
+            note: '这些 ppt 的 ans-job-finished 是滞后/陈旧的；以目录 jobUnfinishCount 为准',
+          });
+        });
+        return null;
+      }
+
+      const secKey = String(this._currentChapterIdValue || '');
+      const now = Date.now();
+      if (this._docKey !== secKey) { this._docKey = secKey; this._docTries = 0; this._docAt = 0; }
+
+      const MAX = Number(this.cfg && this.cfg.safety && this.cfg.safety.docTaskMaxTries) > 0
+        ? Number(this.cfg.safety.docTaskMaxTries) : 5;
+      const GAP = Number(this.cfg && this.cfg.safety && this.cfg.safety.docTaskRetryGapMs) > 0
+        ? Number(this.cfg.safety.docTaskRetryGapMs) : 12000;
+      if (this._docTries >= MAX) {
+        this._logThrottled('doc_task_giveup', 30000, () => {
+          logger.error('ADVANCE', '文档类任务点多次尝试仍未完成，停止本轮（doc_task_unfinished）', {
+            title: this._currentTitle, pendingKinds: docKinds, tries: this._docTries, maxTries: MAX,
+            note: 'PDF/PPT 的完成条件是「点开 + 拉到底」；反复做不掉说明页面结构变了或需要人工看一眼',
+          });
+        });
+        this.stop('doc_task_unfinished');
+        return this._ret('STOPPED');
+      }
+      if (now - (this._docAt || 0) < GAP) {
+        /* ★★ 2026-12-03 真机抓到的第二个 bug：这里原来 return null。
+           调用方把 null 理解成「没有文档要处理」→ 照常切节。
+           于是出现「15:31:06 闸门说本拍不切节 → 15:31:12 照样切」，
+           差 5.8 秒，正好落在 12 秒节流窗口里。
+           **等待 ≠ 没事**：还在等平台记账，必须继续拦住切节。 */
+        /* ★ D-099：节流窗口内**什么也没做**，却回报 progress:true → 掩盖真失败。
+           仍必须拦住切节（调用方按 outcome 拦，不按 progress 拦）。 */
+        return this._ret('DOC_TASK_WAITING', { pendingKinds: docKinds });
+      }
+
+      this._docAt = now;
+      this._docTries += 1;
+
+      /* ★★ D-093（2026-12-04）：按 objectid **逐个**配对阅读器。
+         以前这里只取 pendingObjectIds[0]，滚动时又不分「哪个阅读器属于哪个任务点」，
+         一律全滚 —— 真机 2.3 节（4 个任务点、两个 pan-yz 阅读器
+         file_6b3d… sh=14099 / file_81c3… sh=3612）只做掉一份，另一份永远 finished:false，
+         5 次尝试后 stop('doc_task_unfinished')，后面的文档一次都没试过。 */
+      const targets = this._docPendingTargets(st, sec);
+      const cardsFrameId = (this._cardsFrameInfo(st) || {}).frameId || null;
+      const acts = [];
+      const prog = this._docProgressFor(st);
+      let openedNow = 0;
+      let unmatched = 0;
+
+      /* ① 先逐个点开（每份只点一次，记账在 prog 里，换节即清） */
+      for (const t of targets) {
+        const rec = prog.get(t.objectid) || { opened: false, scrolls: 0, kind: t.kind };
+        prog.set(t.objectid, rec);
+        if (rec.opened || !cardsFrameId) continue;
+        try {
+          const r = await this.adapter.evalInFrame(cardsFrameId, this._docClickExpr(t.objectid));
+          if (r && r.ok) { rec.opened = true; openedNow += 1; acts.push('open:' + t.objectid.slice(0, 8)); }
+          else acts.push('open-miss:' + t.objectid.slice(0, 8) + ':' + String((r && r.reason) || '?'));
+        } catch (_) { acts.push('open-err:' + t.objectid.slice(0, 8)); }
+      }
+
+      /* ② 等阅读器渲染，然后**逐份**配对滚到底（D-093） */
+      await sleep(1200);
+
+      const scrollExpr = `(() => {
+        var acted = [];
+        /* ★★ D-089 修正（2026-12-03 真机实测）：阅读器的滚动容器是 <html>，
+           不是 div。之前只滚 div/section/main/article → 一个都改不动，
+           日志出现 "scroll:0" 却还写着"已拉到末尾" —— 那句是假话，已改。
+           实测：pan-yz 的书籍/PDF 阅读器 documentElement.scrollHeight=14109，
+           把 documentElement.scrollTop 设成 scrollHeight 后确实停在底部。 */
+        var el = document.documentElement;
+        var b1 = el.scrollTop;
+        el.scrollTop = el.scrollHeight;
+        if (el.scrollTop !== b1) acted.push('html:' + b1 + '->' + el.scrollTop);
+        if (document.body) {
+          var b2 = document.body.scrollTop;
+          document.body.scrollTop = document.body.scrollHeight;
+          if (document.body.scrollTop !== b2) acted.push('body:' + b2 + '->' + document.body.scrollTop);
+        }
+        try {
+          var b3 = window.scrollY;
+          window.scrollTo(0, el.scrollHeight);
+          if (window.scrollY !== b3) acted.push('win:' + b3 + '->' + window.scrollY);
+        } catch (e) {}
+        /* 阅读器里若有内部分页容器，也一并推到底 */
+        var sels = ['#viewer','.pdfViewer','.pdfViewerContainer','#viewerContainer',
+                    '.scrollableContainer','.page-container','.pdf-container'];
+        for (var s = 0; s < sels.length; s++) {
+          var nodes = document.querySelectorAll(sels[s]);
+          for (var i = 0; i < nodes.length; i++) {
+            var n = nodes[i];
+            if (n.scrollHeight > n.clientHeight + 20) {
+              var bb = n.scrollTop; n.scrollTop = n.scrollHeight;
+              if (n.scrollTop !== bb) acted.push(sels[s] + ':' + bb + '->' + n.scrollTop);
+            }
+          }
+        }
+        /* 键盘兜底 */
+        try {
+          ['End','PageDown'].forEach(function (k) {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true }));
+            if (document.body) document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, code: k, bubbles: true }));
+          });
+        } catch (e3) {}
+        return { acted: acted, atBottom: (el.scrollTop + el.clientHeight) >= (el.scrollHeight - 30),
+                 scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+      })()`;
+
+      let scrolled = 0;
+      let atBottomCount = 0;
+      /* ★★ D-093：逐份配对 —— 每份文档找**它自己的**阅读器（URL 里带 file_<oid> 或
+         objectid=<oid>），滚完再换下一份。以前是全 frame 无差别滚，滚了也证明不了
+         「第 2 个 PDF 被打开过」。找不到对应帧就现点现滚（阅读器是同一块 DOM 换内容）。 */
+      const MAX_SCROLLS = 2;
+      for (const t of targets) {
+        const rec = prog.get(t.objectid) || { opened: false, scrolls: 0, kind: t.kind };
+        prog.set(t.objectid, rec);
+        if (rec.scrolls >= MAX_SCROLLS) continue;
+
+        let readers = this._docReaderFrames(await this.adapter.getFrameDocuments(), t.objectid);
+        if (!readers.length && cardsFrameId) {
+          try {
+            const r = await this.adapter.evalInFrame(cardsFrameId, this._docClickExpr(t.objectid));
+            if (r && r.ok) { rec.opened = true; await sleep(900); }
+          } catch (_) { /* ignore */ }
+          readers = this._docReaderFrames(await this.adapter.getFrameDocuments(), t.objectid);
+        }
+        if (!readers.length) { unmatched += 1; acts.push('no-reader:' + t.objectid.slice(0, 8)); continue; }
+
+        for (const f of readers) {
+          try {
+            const r = await this.adapter.evalInFrame(f.frameId, scrollExpr);
+            if (r && Array.isArray(r.acted)) {
+              scrolled += r.acted.length;
+              if (r.atBottom) atBottomCount += 1;
+            }
+          } catch (_) { /* 单帧失败不影响其它帧 */ }
+        }
+        rec.scrolls += 1;
+        /* ★ 滚完立刻确认这一份有没有变绿，逐份记账（不再等整节一把梭） */
+        acts.push('doc:' + t.objectid.slice(0, 8) + ':' + rec.scrolls);
+      }
+      acts.push('targets:' + targets.length);
+      acts.push('openedNow:' + openedNow);
+      if (unmatched) acts.push('unmatched:' + unmatched);
+      acts.push('scroll:' + scrolled);
+      acts.push('atBottom:' + atBottomCount);
+
+      /* ★★ 不许再把「没滚动」写成「已拉到末尾」。
+         实测教训：上一次日志写"已点开并拉到末尾"，实际 scroll:0 一下都没动 ——
+         这种假成功比报错危险得多（D-085 的同一条原则）。 */
+      if (scrolled === 0 && atBottomCount === 0) {
+        logger.warn('ADVANCE', '文档任务点：这轮没能滚动阅读器（不算成功，下一轮重试）', {
+          title: this._currentTitle,
+          pendingKinds: docKinds,
+          attempt: this._docTries,
+          note: '滚动容器没找到；真机实测容器是 <html>，若这里持续为 0 说明页面结构变了',
+        });
+        /* ★ D-099：「滚了但没动」是**失败的味道**，不是进展。原来报 progress:true，
+           等于告诉上层「有进展，继续转」——那正是页面结构变了却一直转下去的形态。
+           现在如实报非进展；次数上限（docTaskMaxTries）仍会把它收口到 doc_task_unfinished。 */
+        return this._ret('DOC_SCROLL_NOOP');
+      }
+
+      logger.info('ADVANCE', '本节文档任务点：逐份点开并滚到末尾（D-093）', {
+        title: this._currentTitle,
+        pendingKinds: docKinds,
+        pendingObjectIds: sec.pendingObjectIds || [],
+        targets: targets.map((t) => ({ oid: t.objectid.slice(0, 8), kind: t.kind })),
+        openedNow, unmatched,
+        finishedCount: sec.finishedCount, total: sec.total,
+        attempt: this._docTries, maxTries: MAX,
+        actions: acts,
+        rule: 'PDF/PPT 完成条件＝点进去+全部拉到底（主人实测）；多份逐个配对，不再只做第一份',
+      });
+
+      /* 本拍动过手 → 让上层等一下再重新探，别在同一拍下结论 */
+      return this._ret('DOC_TASK_PROGRESS', {
+        pendingKinds: docKinds,
+        scrolled, atBottom: atBottomCount, openedNow, targets: targets.length, unmatched,
+      });
+    } catch (e) {
+      /* ★ D-089：异常不许静默变成「没欠账」。上一轮就是因为这里吞掉了错误，
+         才出现「日志说拉到底、紧接着又切节」的自相矛盾。 */
+      logger.warn('ADVANCE', '文档任务点处理异常（本拍不切节，等下一拍重试）', {
+        title: this._currentTitle,
+        err: String((e && e.message) || e).slice(0, 160),
+      });
+      /* ★ D-099：异常当然不是进展。原来 return progress:true，等于「出错也算往前走」，
+         会把 failures 清零 —— 一个每拍都抛异常的缺陷因此可以永远转下去。 */
+      return this._ret('DOC_TASK_ERROR');
+    }
+  }
+
+  /* ── ★★ D-093：文档任务点「一份一对」的四个小工具 ─────────────────────────
+     抽出来的原因：原来的实现把「点哪一个」「滚哪一个」混在一段 130 行的内联代码里，
+     于是「只做第一份」这个 bug 谁都没看出来。拆成四个单一职责的小函数后，
+     每一份文档的打开/滚动都能被单独断言（见 engine/d093-doc-multi.test.cjs）。 */
+
+  /**
+   * 本节待做的文档类任务点清单（按 objectid 去重，带 kind）。
+   * 优先用探针的逐任务点清单（含 objectid 与 kind），拿不到时退回 judge 给的对象列表。
+   */
+  _docPendingTargets(st, sec) {
+    const DOC_KINDS = ['ppt', 'book', 'document'];
+    const out = [];
+    const cur = this._currentTocItem(st) || {};
+    const want = String(cur.chapterId || this._currentChapterIdValue || '');
+    const inv = this._lastInventory;
+    const tasks = (inv && Array.isArray(inv.tasks)) ? inv.tasks : [];
+    for (const t of tasks) {
+      if (!t || t.finished === true) continue;
+      if (DOC_KINDS.indexOf(String(t.kind || '')) < 0) continue;
+      const oid = String(t.objectid || '');
+      if (!oid) continue;
+      const kid = knowledgeIdOf(t.frameUrl);
+      if (want && kid && kid !== want) continue;          /* 上一节的任务点不许串进来 */
+      if (out.some((x) => x.objectid === oid)) continue;
+      out.push({ objectid: oid, kind: String(t.kind || '') });
+    }
+    if (!out.length && sec && Array.isArray(sec.pendingObjectIds)) {
+      for (const raw of sec.pendingObjectIds) {
+        const oid = String(raw || '');
+        if (!oid || out.some((x) => x.objectid === oid)) continue;
+        out.push({ objectid: oid, kind: 'unknown' });
+      }
+    }
+    return out;
+  }
+
+  /** 本节文档处理进度（换节即重建，避免上一节的记录挡住这一节）。 */
+  _docProgressFor(st) {
+    const cur = this._currentTocItem(st) || {};
+    const key = String(cur.chapterId || this._currentChapterIdValue || '');
+    if (!this._docProgress || this._docProgressKey !== key) {
+      this._docProgressKey = key;
+      this._docProgress = new Map();
+    }
+    return this._docProgress;
+  }
+
+  /** 在 cards frame 里点开「某个 objectid」的文档条目（点标题链接，不点装饰图标）。 */
+  _docClickExpr(oid) {
+    return `(() => {
+      var oid = ${JSON.stringify(String(oid || ''))};
+      var cts = document.querySelectorAll('.ans-attach-ct');
+      var hit = null;
+      for (var i = 0; i < cts.length; i++) {
+        var el = cts[i];
+        if (el.classList.contains('ans-job-finished')) continue;
+        var f0 = el.querySelector('iframe');
+        var d0 = f0 ? (f0.getAttribute('data') || '') : '';
+        var inHtml = String(el.innerHTML || '');
+        if (oid && d0.indexOf(oid) < 0 && inHtml.indexOf(oid) < 0) continue;
+        hit = el; break;
+      }
+      if (!hit) return { ok: false, reason: 'no-pending-doc-node' };
+      var done = [];
+      var a = hit.querySelector('a');
+      if (a) { try { a.click(); done.push('click-a'); } catch (e1) {} }
+      if (!a) { try { hit.click(); done.push('click-node'); } catch (e2) {} }
+      var f2 = hit.querySelector('iframe');
+      return {
+        ok: true, clicked: done,
+        iframeSrc: f2 ? String(f2.getAttribute('src') || '').slice(0, 80) : '',
+        finishedNow: hit.classList.contains('ans-job-finished'),
+      };
+    })()`;
+  }
+
+  /**
+   * 找出「属于这一份文档」的阅读器 frame。
+   * 真机证据：pan-yz.chaoxing.com/screen/v2/file_**<objectid>**（两份文档 = 两个帧），
+   * 外壳是 mooc-ans/screen/file?objectid=<objectid>。两种形态都算命中。
+   */
+  _docReaderFrames(frames, oid) {
+    const o = String(oid || '');
+    if (!o) return [];
+    const out = [];
+    for (const f of Array.isArray(frames) ? frames : []) {
+      const u = String((f && f.url) || '');
+      if (!u) continue;
+      if (u.indexOf(o) < 0) continue;
+      if (!/pan-yz|screen\/v2|modules\/(pdf|book)|objectid=|knowledge\/cards/i.test(u)) continue;
+      out.push(f);
+    }
+    return out;
   }
 
   /**
@@ -2654,9 +3805,9 @@ class LearnMachine {
               title: col.title, waitedMs: waited, timeoutMs,
             });
             col.state = 'timeout';
-            this._countSectionOutcome();
+            
             this.failures = 0;
-            return this.advanceSection(st);
+            return this.advanceSection(st, { by: 'toc-section-done', note: '卡片清单超时但目录说整节完成' });
           }
           col.state = 'timeout';
           logger.error('ADVANCE', '卡片清单迟迟读不到（超时），停止本轮', {
@@ -2665,7 +3816,7 @@ class LearnMachine {
             hasCardsFrame: !!cf,
           });
           this.stop('card_detect_timeout');
-          return { progress: false, outcome: 'STOPPED' };
+          return this._ret('STOPPED');
         }
         /* 未就绪：本拍不做任何结论（避免拿旧 inventory 下判定） */
         return null;
@@ -2705,9 +3856,9 @@ class LearnMachine {
             title: col.title, cardid: nk.slice(0, 16), waitedMs: waited,
             note: 'D-081：不再让它把并集永久判成 false',
             cardDom: cardDomSummary,
-            hint: 'D-083：结构摘要见 cardDom；完整摘要已写入 diagnostics/*document_card_seen.json',
+            hint: 'D-084：结构快照在「卡片挂载」时就已落盘（diagnostics/*-card_structure-*.json）',
           });
-          await this._captureDocumentCardSnapshot(st, col, nk);
+          this._captureCardSnapshot(st, col, 'no_target');
           this._cardAwait = null;
           return null;
         }
@@ -2718,15 +3869,15 @@ class LearnMachine {
               title: col.title, cardid: String(this._cardAwait.cardid).slice(0, 16), waitedMs: waited, timeoutMs,
             });
             this._cardAwait = null;
-            this._countSectionOutcome();
+            
             this.failures = 0;
-            return this.advanceSection(st);
+            return this.advanceSection(st, { by: 'toc-section-done', note: '切卡超时但目录说整节完成' });
           }
           logger.error('ADVANCE', '切卡后任务点迟迟未就绪（超时），停止本轮', {
             title: col.title, cardid: String(this._cardAwait.cardid).slice(0, 16), waitedMs: waited, timeoutMs,
           });
           this.stop('card_detect_timeout');
-          return { progress: false, outcome: 'STOPPED' };
+          return this._ret('STOPPED');
         }
         return null;                      /* 等采集，不重复点击 */
       }
@@ -2778,7 +3929,7 @@ class LearnMachine {
     });
     const cf2 = this._cardsFrameInfo(st);
     await this._waitCardsTasksReady(cf2 && cf2.frameId, 5000);
-    return { progress: true, outcome: 'CARD_SWITCHED' };
+    return this._ret('CARD_SWITCHED');
   }
 
   /**
@@ -2787,6 +3938,11 @@ class LearnMachine {
    */
   _recordCurrentCard(st, col) {
     try {
+      /* ★ D-084：**先落结构快照，再做统计**。
+         位置很关键：下面每个 return 的条件（curNum 读不到 / 卡不在清单里 /
+         `_sectionPendingVideos` 不 ok）**恰好就是「这是一张文档/课件卡」的特征** ——
+         把采集放在它们后面，等于对最需要样本的那类卡片永久失明。 */
+      this._captureCardSnapshot(st, col, 'card_mounted');
       /* ★ D-070：防御性初始化。原实现直接 this._cardScan.get()，
          若谁先调本方法（测试/未来重构），会 TypeError 并被下面的 catch 静默吞掉 —— 
          表现为"什么都没发生"，极难排查。 */
@@ -3216,7 +4372,7 @@ class LearnMachine {
     if (!liveId) {
       this.failures += 1;
       logger.warn('LIVE', '直播任务点缺少 liveId，无法定位播放器', { section: this._currentTitle, kind: 'live' });
-      return { progress: false, outcome: 'LIVE_NO_ID' };
+      return this._ret('LIVE_NO_ID');
     }
 
     /* 上下文只需抓一次（userid/clazzid/courseid），之后 Node 侧直接发请求 */
@@ -3227,16 +4383,36 @@ class LearnMachine {
       logger.warn('LIVE', '读取直播信息失败', {
         section: this._currentTitle, liveId, error: (info && info.error) || 'unknown',
       });
-      return { progress: false, outcome: 'LIVE_INFO_FAIL' };
+      return this._ret('LIVE_INFO_FAIL');
     }
 
     if (info.percent >= donePercent) {
       logger.info('LIVE', '直播回放已达超星完成线，切下一节', {
         section: this._currentTitle, percent: info.percent, donePercent,
       });
+      /* ★ D-102（写 D-102 的测试时抓到的真缺陷）：早退必须先**收摊**。
+         这条路径在「上一拍已经开了播放器、这一拍服务端忽然说到完成线」时进入，
+         原来直接 return advanceSection —— 播放器标签页没人关、_liveWait 没人清，
+         一节节积累下去就是真机上「堆了 8 个 HLS 播放器、单进程 793MB」那个形状。 */
+      if (this._livePlayer && this._livePlayer.liveId === liveId) {
+        try { await this.adapter.closeTarget(this._livePlayer.targetId); } catch (_) { /* ignore */ }
+        logger.info('LIVE', '已达完成线，关闭遗留的播放器标签页', {
+          section: this._currentTitle, targetId: this._livePlayer.targetId,
+        });
+        this._livePlayer = null;
+      }
+      this._liveWait = null;
+      const studyTarget0 = (typeof this.adapter.getTargetId === 'function') ? this.adapter.getTargetId() : null;
+      if (studyTarget0) { try { await this.adapter.attachTarget(studyTarget0); } catch (_) { /* ignore */ } }
       this._videoSeenThisSection = true;
       this.failures = 0;
-      return this.advanceSection(st);
+      /* ★ D-101：这个 percent 来自**平台接口**（服务端算的观看时长），
+         不是前端类名 —— 按 PLATFORM_INDEX 记账，不是「我们播完了」。 */
+      
+      return this.advanceSection(st, {
+        by: 'live-platform-percent',
+        note: '直播回放平台进度已达完成线（服务端 percent=' + info.percent + ' ≥ ' + donePercent + '）',
+      });
     }
 
     const studyTarget = (typeof this.adapter.getTargetId === 'function') ? this.adapter.getTargetId() : null;
@@ -3278,7 +4454,7 @@ class LearnMachine {
         this._livePlayer = null;
         if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
         this.failures += 1;
-        return { progress: false, outcome: 'LIVE_START_FAIL' };
+        return this._ret('LIVE_START_FAIL');
       }
     }
 
@@ -3292,71 +4468,99 @@ class LearnMachine {
       this._livePlayer = null;
       if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
       this.failures += 1;
-      return { progress: false, outcome: 'LIVE_START_FAIL' };
+      return this._ret('LIVE_START_FAIL');
     }
     logger.info('LIVE', '直播播放器正在播放（服务端进度按墙钟累计）', {
       section: this._currentTitle, percent: info.percent, durationSec: info.duration, targetId: playerId,
     });
 
-    /* ── 轮询：进度走 Node 侧 fetch，循环内不再切 target ── */
-    const deadline = Date.now() + maxMs;
-    let last = info;
-    let reviveAttempts = 0;
-    while (Date.now() < deadline) {
-      await sleep(pollMs);
-      const now = await this._liveInfo(knowledgeId, liveId, ctx);
-      if (now && now.ok) {
-        last = now;
-        logger.info('LIVE', '直播观看进度（服务端口径）', {
-          section: this._currentTitle,
-          percent: now.percent,
-          watchedMin: +(now.timeLong / 60000).toFixed(1),
-          durationMin: +(now.duration / 60).toFixed(1),
-          donePercent,
-        });
-        if (now.percent >= donePercent) break;
-      } else {
-        logger.warn('LIVE', '本轮读进度失败', { error: (now && now.error) || 'unknown' });
-      }
-      /* 保活：我们从头到尾都附着在播放器上，直接确认它还在 playing（不切 target） */
-      let alive = { ok: false };
-      try {
-        alive = await this._liveEnsurePlaying(8000);
-      } catch (e) {
-        alive = { ok: false, error: String((e && e.message) || e).slice(0, 120) };
-        /* 连接可能掉了，重新附着一次播放器再试 */
-        try { await this.adapter.attachTarget(playerId); } catch (_) { /* ignore */ }
-      }
-      if (!alive.ok) {
-        reviveAttempts += 1;
-        logger.warn('LIVE', '播放器掉线，尝试重新播放', { attempt: reviveAttempts, error: alive.error });
-        if (reviveAttempts > 8) {
-          logger.warn('LIVE', '播放器反复掉线，放弃本条直播', { attempts: reviveAttempts });
-          break;
-        }
-      }
+    /* ── 轮询：进度走 Node 侧 fetch，**每拍只走一圈**（D-102） ──
+       原来是 `while (Date.now() < deadline) { sleep(pollMs); … }` —— 一整段都在同一个
+       tick 里，最长 150 分钟。那期间主循环完全停摆：停止按钮没反应、maxRuntimeMs 不检查、
+       无进展计数不更新。现在改成「一拍一个 poll 周期」，状态落在 this._liveWait 上，
+       由主循环反复进来，每次只推进一格。 */
+    const wait = (this._liveWait && this._liveWait.liveId === liveId) ? this._liveWait : {
+      liveId, startedAt: Date.now(), reviveAttempts: 0, last: info, playerId,
+    };
+    this._liveWait = wait;
+    if (Date.now() - wait.startedAt > maxMs) {
+      /* 超时：**故意不关播放器**，让它继续累计，下一轮 tick 复用同一个标签页。
+         ★ 但 `_liveWait` **不清**：清了就等于把 150 分钟的时钟归零，
+         下一拍又能等满 150 分钟 —— 会变成永远等下去。
+         保留它，之后每一拍都立刻超时并 failures+1，
+         主循环的连续失败闸门很快就会收口（而不是干等一整天）。 */
+      if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
+      this.failures += 1;
+      logger.warn('LIVE', '等待超时，直播未达完成线（播放器保留，稍后继续）', {
+        section: this._currentTitle, percent: wait.last ? wait.last.percent : 0, donePercent,
+        waitedMin: +((Date.now() - wait.startedAt) / 60000).toFixed(1), maxMin: +(maxMs / 60000).toFixed(1),
+        note: '时钟不归零：继续超时会持续记失败，由主循环收口',
+      });
+      return this._ret('LIVE_TIMEOUT');
     }
+
+    await sleep(pollMs);
+    const now = await this._liveInfo(knowledgeId, liveId, ctx);
+    if (now && now.ok) {
+      wait.last = now;
+      logger.info('LIVE', '直播观看进度（服务端口径）', {
+        section: this._currentTitle,
+        percent: now.percent,
+        watchedMin: +(now.timeLong / 60000).toFixed(1),
+        durationMin: +(now.duration / 60).toFixed(1),
+        donePercent,
+        waitedMin: +((Date.now() - wait.startedAt) / 60000).toFixed(1),
+      });
+    } else {
+      logger.warn('LIVE', '本轮读进度失败', { error: (now && now.error) || 'unknown' });
+    }
+    const last = wait.last || info;
 
     if (last.percent >= donePercent) {
       /* 达标才关播放器，并清掉复用记录 */
       try { await this.adapter.closeTarget(playerId); } catch (_) { /* ignore */ }
       this._livePlayer = null;
+      this._liveWait = null;
       if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
       logger.info('LIVE', '直播回放完成', {
         section: this._currentTitle, percent: last.percent, watchedMin: +(last.timeLong / 60000).toFixed(1),
       });
       this._videoSeenThisSection = true;
       this.failures = 0;
-      return this.advanceSection(st);
+      /* ★ D-101：判据是平台接口的 percent（服务端计时）。 */
+      
+      return this.advanceSection(st, {
+        by: 'live-platform-percent',
+        note: '直播回放轮询至平台完成线（服务端 percent=' + last.percent + ' ≥ ' + donePercent + '）',
+      });
     }
 
-    /* 超时：**故意不关播放器**，让它继续累计，下一轮 tick 复用同一个标签页 */
-    if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
-    this.failures += 1;
-    logger.warn('LIVE', '等待超时，直播未达完成线（播放器保留，稍后继续）', {
-      section: this._currentTitle, percent: last.percent, donePercent,
+    /* 保活：我们从头到尾都附着在播放器上，直接确认它还在 playing（不切 target） */
+    let alive = { ok: false };
+    try {
+      alive = await this._liveEnsurePlaying(8000);
+    } catch (e) {
+      alive = { ok: false, error: String((e && e.message) || e).slice(0, 120) };
+      try { await this.adapter.attachTarget(playerId); } catch (_) { /* ignore */ }
+    }
+    if (!alive.ok) {
+      wait.reviveAttempts += 1;
+      logger.warn('LIVE', '播放器掉线，尝试重新播放', { attempt: wait.reviveAttempts, error: alive.error });
+      if (wait.reviveAttempts > 8) {
+        logger.warn('LIVE', '播放器反复掉线，放弃本条直播', { attempts: wait.reviveAttempts });
+        this._liveWait = null;
+        if (studyTarget) { try { await this.adapter.attachTarget(studyTarget); } catch (_) { /* ignore */ } }
+        this.failures += 1;
+        return this._ret('LIVE_PLAYER_LOST');
+      }
+    }
+
+    /* 一拍结束：把控制权交回主循环（停止/兜底/无进展检测都在那里）。
+       这不是「进展」—— 我们只是等了一个 poll 周期，所以 progress=false + waiting。 */
+    return this._ret('LIVE_WAITING', {
+      percent: last.percent, donePercent,
+      waitedMin: +((Date.now() - wait.startedAt) / 60000).toFixed(1),
     });
-    return { progress: false, outcome: 'LIVE_TIMEOUT' };
   }
 
   /** 驱动指定的那个播放器开始播放（只点它自己的 frame，不碰其它播放器） */
@@ -3531,15 +4735,12 @@ class LearnMachine {
     return String((v && v.src) || '').slice(0, 200);
   }
 
-  /** 进节时该视频进度是否已达判定线（= 平台早已标绿的古老视频） */
-  _greenAtEntry(v) {
-    try {
-      const k = this._videoKey(v);
-      const m = this._videoEntryProgress;
-      if (!(m instanceof Map) || !k || !m.has(k)) return false;
-      return Number(m.get(k)) >= this.cfg.video.progressDoneRatio;
-    } catch (_) { return false; }
-  }
+  /* ★ D-104：这里原来有一个 `_greenAtEntry(v)` —— 进节时判「该视频是否早已标绿」。
+     全仓库**没有任何调用点**（连注释里都没提）：它是 D-077 把口径从「点过播放」
+     改成「真播了多久」之后留下的孤儿。留着比删掉危险 ——
+     下一个人会以为「平台早绿」这条判据还在生效，于是按它的语义去改别处。
+     真正在生效的早绿判据见 _platformDoneForSection / _cardTargetsDone。
+     （按主人规定：只删代码里的死函数，不动任何文件。） */
 
   /** 刚切过卡片的豁免窗口（默认 8s，可配 safety.cardSwitchSettleMs） */
   _recentlySwitchedCard() {
@@ -3624,34 +4825,96 @@ class LearnMachine {
    * 这样 `--export-repro` 不需要任何改动就能把它带进复现包。
    * @returns {Promise<string>} 快照路径；失败返回空串
    */
-  async _captureDocumentCardSnapshot(st, col, cardid) {
-    if (this._docSnapDone) return '';
-    this._docSnapDone = true;
+  /**
+   * ★ D-084（复测 §3 / §9-1）：卡片结构快照 —— **采集点从 `noTarget` 分支挪到「卡片一挂载就采」**。
+   *
+   * 原设计（D-083）挂在 `noTarget` 放行分支上，复测用真机证明它**结构性不可达**：
+   *
+   *   13:57:39 本节有多个知识卡片，开始逐卡采集 {"cards":2}
+   *            播卡 1 的视频 475.2 秒
+   *   14:13:51 已切换到知识卡片 {"title":"2","cardid":"1266882041"}
+   *   14:13:58 本节在目录里已标记完成，直接切下一节（跳过逐卡采集与并集判定）
+   *            ↑ D-081 早退抢先，`_ensureCardsScanned` 再没跑过
+   *
+   * 也就是说：**平台把整节标成完成的那一刻，`noTarget` 永远不会出现**，
+   * 而「整节已完成」恰恰是课件卡最常见的结局。D-081 与 D-083 在这个场景下互相抵消。
+   *
+   * 现在改成「谁先看见卡片谁采」：
+   *   · `_recordCurrentCard()` —— 每张挂载的卡都过这里（**在它的早期 return 之前**，
+   *     否则「0 个目标类任务点」正是它 return 的理由，等于对文档卡永久失明）；
+   *   · 「本节已标记完成」早退 —— 走之前把当下这张卡留下；
+   *   · `noTarget` 分支 —— 保留（去重后是空操作）。
+   *
+   * 去重按 **cardid**（不是按节）：一节多卡时每张卡都该留一份，这正是 document 判据需要的样本。
+   *
+   * 同步写（不做 await）：`_recordCurrentCard` 是同步方法，且一次 fs write 只是毫秒级。
+   *
+   * @param {object} st   当前状态（可为 null）
+   * @param {object} col  `_cardCollect`（多卡采集表，可空）
+   * @param {string} why  触发点：card_mounted / done_section_early_exit / no_target
+   * @returns {string} 落盘路径；跳过或失败返回空串
+   */
+  _captureCardSnapshot(st, col, why) {
     try {
+      const cf = this._cardsFrameInfo ? this._cardsFrameInfo(st || this._lastState) : null;
+      const curNum = cf && cf.num != null ? cf.num : null;
+      const cards = (col && col.cards) || [];
+      const curCard = curNum != null ? cards.find((c) => Number(c.num) === Number(curNum)) : null;
+      const cardid = String((curCard && curCard.cardid) || (curNum != null ? 'num' + curNum : 'unknown'));
+      if (!(this._cardSnapKeys instanceof Set)) this._cardSnapKeys = new Set();
+      if (this._cardSnapKeys.has(cardid)) return '';
+      this._cardSnapKeys.add(cardid);
+
       const base = process.env.CX_STATE_DIR || path.join(__dirname, '..', '..', '.state');
       const dir = path.join(base, 'diagnostics');
       fs.mkdirSync(dir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const inv = (this._lastInventory && this._lastInventory.tasks) || [];
+      const kinds = {};
+      for (const t of inv) {
+        const k = String((t && t.kind) || 'unknown');
+        kinds[k] = (kinds[k] || 0) + 1;
+      }
       const payload = {
         at: new Date().toISOString(),
-        reason: 'document_card_seen',
+        reason: 'card_structure',
+        why: String(why || ''),
         section: this._currentTitle,
-        cardTitle: (col && col.title) || '',
-        cardid: String(cardid || '').slice(0, 64),
-        tasks: (this._lastInventory && this._lastInventory.tasks) || [],
+        chapterId: String(this._currentChapterIdValue || ''),
+        cardTitle: (curCard && curCard.title) || '',
+        cardNum: curNum,
+        cardsTotal: cards.length || (col && col.total) || 0,
+        cardid: cardid.slice(0, 64),
+        /* 任务点类型分布 —— 判「这张卡到底有没有计分任务点」的第一手证据 */
+        taskKinds: kinds,
+        tasks: inv,
         cardDom: this._lastCardDom || null,
         counters: this.counters,
-        note: 'D-083：document/课件卡不支持推进，这里只留结构给下一版定判据',
+        note: 'D-084：卡片一挂载就采（不再等 noTarget），供下一版定 document 完成判据',
       };
-      const jsonPath = path.join(dir, stamp + '-document_card_seen.json');
-      fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
-      logger.info('DIAG', '已保存 document 卡片结构快照（D-083，供下一版定判据）', {
-        json: jsonPath, cardid: String(cardid || '').slice(0, 16),
+      /* ★ D-084 修（破坏测试 D5 抓到的真 bug）：文件名必须**全局唯一**。
+         原实现只有 `时间戳 + why`，而时间戳是 toISOString() 毫秒级 ——
+         同一毫秒内“清单就绪前的 num2”和“就绪后的真 cardid”会撞名，
+         后一张把前一张**静默覆盖**（破坏测试在套件里同毫秒命中，单独跑因跨毫秒而漏掉）。
+         丢样本是这套诊断最不能接受的错：看上去有文件，其实少了一张卡。
+         修法：文件名带 cardid 的安全摘要（只留 [A-Za-z0-9_-]），再退让到序号，
+         保证“两次写入 = 两个文件”。 */
+      const safeId = String(cardid).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 16) || 'x';
+      const baseName = stamp + '-card_structure-' + String(why || 'x') + '-' + safeId;
+      let jsonPath = path.join(dir, baseName + '.json');
+      for (let n = 2; fs.existsSync(jsonPath) && n <= 50; n += 1) {
+        jsonPath = path.join(dir, baseName + '-' + n + '.json');
+      }
+      /* ★ D-106：同样脱敏后再落盘（这里含 frameUrl 与任务点清单，是泄露面最大的一份）。 */
+      fs.writeFileSync(jsonPath, JSON.stringify(redactDeep(payload), null, 2), 'utf8');
+      logger.info('DIAG', '已保存卡片结构快照（D-084）', {
+        json: jsonPath, why, cardid: cardid.slice(0, 16),
         nodes: (this._lastCardDom && this._lastCardDom.nodes && this._lastCardDom.nodes.length) || 0,
+        kinds,
       });
       return jsonPath;
     } catch (e) {
-      logger.warn('DIAG', 'document 卡片快照保存失败（不影响主流程）', { error: String((e && e.message) || e) });
+      logger.warn('DIAG', '卡片结构快照保存失败（不影响主流程）', { error: String((e && e.message) || e) });
       return '';
     }
   }
@@ -3678,10 +4941,10 @@ class LearnMachine {
     logger.info('ADVANCE', '本节所有已采集卡片的目标点均已全绿，结算并切下一节', {
       title: this._currentTitle, where, cards: this._cardScan ? this._cardScan.size : 0,
     });
-    this._countSectionOutcome();
+    
     this.failures = 0;
     this._resetSectionWait();
-    return this.advanceSection(st);
+    return this.advanceSection(st, { by: 'page-video-task-finished', note: '全部已采集卡片的目标点均全绿' });
   }
 
   /** ★ D-074：本节「结不了论」的计时起点复位（切节时调用） */
@@ -3757,12 +5020,32 @@ class LearnMachine {
    *
    * 判据：**本次是否真的推动过目标点**（_startedVideoSrcs 非空 = 本节起播过视频）。
    */
-  _countSectionOutcome() {
+  /**
+   * ★★ D-111：**唯一的 tick 返回构造点**。
+   * 一个 outcome 算不算「有进展 / 在等」，只由 OUTCOME_EFFECT 决定，不在调用点手写。
+   * 未登记的 outcome 直接抛错 —— 堵死"新加一条路、顺手写个布尔"的老路。
+   * @param {string} outcome 结果名（必须在 OUTCOME_EFFECT 里登记）
+   * @param {object} [extra] 额外字段（进节数、文档进度等），覆盖表里的默认
+   */
+  _ret(outcome, extra) {
+    const eff = OUTCOME_EFFECT[outcome];
+    if (!eff) {
+      throw new Error('未登记的 outcome: ' + outcome
+        + '（请在 machine.js 的 OUTCOME_EFFECT 里声明它的 progress / waiting）');
+    }
+    const out = { progress: eff.progress, outcome };
+    if (eff.waiting) out.waiting = true;
+    if (extra) Object.assign(out, extra);
+    return out;
+  }
+
+  _countSectionOutcome(opts) {
     /* ★ D-077（复测真机）：判据从「点过播放」改成「本节实际播了多久 / 推进了多少」。
        复测证据：1.3 只播 1.9 秒 / 3424.4 秒、1.5 只播 0.2 秒 / 5211.6 秒，却都记了
        completed+1 —— 因为 WAIT_LOAD 里点了 videoToggle 推动加载，progress 过 0.5%
        就触发 _markVideoStarted，而「播过」标志原本放在那个函数里。
        后果：maxSections=3 的配额被这两节占掉，一轮只兑现 1 节真视频。 */
+    const o = opts || {};
     const minSec = Number(this.cfg && this.cfg.safety && this.cfg.safety.completedMinPlayedSec);
     const minPct = Number(this.cfg && this.cfg.safety && this.cfg.safety.completedMinProgressPct);
     const sec = Number(this._maxAdvanceThisSection) || 0;
@@ -3770,6 +5053,32 @@ class LearnMachine {
     const played = sec >= (minSec > 0 ? minSec : 30) || pct >= (minPct > 0 ? minPct : 5);
     if (played) this.counters.sectionsCompleted += 1;
     else this.counters.sectionsSkipped += 1;
+
+    /* ★ D-086（B）：**跳过必须带理由和证据等级**。
+       旧实现只加一个 skipped 计数，理由是空的 —— 于是收尾只能报「22 节全跳过、0 错误」，
+       用户读成「刷完了」。现在每一节都留一条可核对的记录，收尾按语义分桶。 */
+    let rec = null;
+    try {
+      rec = {
+        section: this._currentTitle,
+        chapterId: String(this._currentChapterIdValue || ''),
+        played: played,
+        by: String(o.by || 'unknown'),
+        tier: Evidence.tierOf(o.by),
+        progress: Math.round(pct * 10) / 10,
+        advanceSec: Math.round(sec * 10) / 10,
+        ended: !!(this._lastState && this._lastState.video && this._lastState.video.ended),
+        note: String(o.note || ''),
+        at: new Date().toISOString(),
+      };
+      if (!Array.isArray(this.outcomes)) this.outcomes = [];
+      this.outcomes.push(rec);
+      /* 矛盾要留痕：判据说完成、但我们自己没播 → 记一条 conflict */
+      if (o.conflicts && Array.isArray(o.conflicts) && o.conflicts.length) {
+        rec.conflicts = o.conflicts.slice(0, 6);
+      }
+    } catch (_) { rec = null; }
+
     /* ★ D-074（复测 A3）：逐节可核对 —— 否则「1/2 到底哪节记成 completed」查不出来。 */
     logger.info('ADVANCE', played ? '本节结算：本次真播过 → completed+1' : '本节结算：本次没播过 → skipped+1', {
       section: this._currentTitle,
@@ -3779,6 +5088,10 @@ class LearnMachine {
       maxProgressPct: Math.round(pct * 10) / 10,
       needSec: minSec > 0 ? minSec : 30,
       needPct: minPct > 0 ? minPct : 5,
+      /* ★ D-086：跳过的**依据**与等级。没有这一栏，跳过就等于没发生。 */
+      by: rec ? rec.by : 'unknown',
+      tier: rec ? rec.tier : -1,
+      bucket: rec ? Evidence.classifyOutcome(rec) : 'unknown',
       completed: this.counters.sectionsCompleted,
       skipped: this.counters.sectionsSkipped,
       maxSections: this.cfg && this.cfg.maxSections,
@@ -3786,10 +5099,47 @@ class LearnMachine {
     return played;
   }
 
+  /** ★ D-086（B）：语义化汇总 —— 完成 / 平台确认 / 不支持 / 未验证 + 可疑标记。 */
+  summary() {
+    try {
+      const s = Evidence.summarize(this.outcomes || []);
+      return s;
+    } catch (_) {
+      return { total: 0, played: 0, platformConfirmed: 0, skippedUnsupported: 0, unverified: 0, byReason: {}, unverifiedSections: [], suspect: false };
+    }
+  }
+
   _bumpUnstartable(oid) {
     if (!oid) return;
     const n = (this._unstartableVideoIds.get(oid) || 0) + 1;
     this._unstartableVideoIds.set(oid, n);
+  }
+
+  /**
+   * ★ D-099：媒体**硬错**按 objectid 记账（「点了播放但没动」的可定位证据）。
+   *
+   * 判据只看浏览器自己说的（不猜）：
+   *   error        非空 → 解码/取流失败（404/403 都是 MEDIA_ERR_SRC_NOT_SUPPORTED=4）
+   *   networkState 3   → NETWORK_NO_SOURCE（没有可用源）
+   *   readyState   0   → HAVE_NOTHING（元数据都没拿到）
+   * 三条同时成立才算硬错；只满足 readyState 0 时可能是「刚点开还没加载」，不算。
+   *
+   * @returns {{error:number, networkState:number, attempts:number, hard:boolean}}
+   */
+  _noteMediaError(video) {
+    const oid = String((video && video.objectid) || '');
+    const errCode = Number(video && video.error && video.error.code ? video.error.code : 0) || 0;
+    const ns = Number((video && video.networkState) || 0) || 0;
+    const rs = Number((video && video.readyState) || 0) || 0;
+    /* error 字段在探针里是字符串（"4:MEDIA_ELEMENT_ERROR: Format error"），统一取首个数字 */
+    let errNum = errCode;
+    if (!errNum && video && typeof video.error === 'string') {
+      const m = String(video.error).match(/^(\d+)/);
+      if (m) errNum = Number(m[1]);
+    }
+    const hard = (errNum > 0) || (ns === 3) || (rs === 0 && ns === 3);
+    if (hard && oid) this._bumpUnstartable(oid);
+    return { error: errNum, networkState: ns, readyState: rs, attempts: oid ? (this._unstartableVideoIds.get(oid) || 0) : 0, hard };
   }
 
   /**
@@ -3868,11 +5218,39 @@ class LearnMachine {
     const inv = this._lastInventory;
     const all = (inv && Array.isArray(inv.tasks)) ? inv.tasks : [];
     if (!wantId) return all;
+    const re = /[?&]knowledgeid=([0-9]+)/i;
     const matched = all.filter((t) => {
-      const m = /[?&]knowledgeid=([0-9]+)/i.exec(String(t.frameUrl || ''));
+      const m = re.exec(String(t.frameUrl || ''));
       return !!(m && m[1] === wantId);
     });
-    return matched.length ? matched : all;
+    if (matched.length) return matched;
+
+    /* ★★ D-096：匹配不到时**不许** fail-open 把全部任务点交回去。
+       原来 `return matched.length ? matched : all` —— 只要清单里有一个任务点来自别的节
+       （切节瞬间、旧 frame 还没换掉、探针读到残留），就会把**上一节的**任务点当成本节的，
+       于是「本节已完成」判定用的是别的节的证据。
+       同一个仓库里 judge.scopeTasksToSection() 是 fail-closed（判 stale、拒绝下结论），
+       两边口径不一致，等于给同一条数据两套答案。
+
+       但也不能一律返回空：早期探针/手工构造的清单里 frameUrl 可能整体没有 knowledgeid，
+       那不是「属于别的节」，而是「没法判断归属」。所以先分类： */
+    const withId = all.filter((t) => re.test(String(t.frameUrl || '')));
+    if (withId.length) {
+      /* 有 id、但一个都不是本节 → 这份清单是别的节的，本拍不拿它做判断 */
+      this._logThrottled('tasks_scope_stale', 15000, () => {
+        logger.warn('STATE', '任务点清单不属于本节，本拍不据此下结论（fail-closed，D-096）', {
+          wantChapterId: wantId,
+          seenChapterIds: Array.from(new Set(withId.map((t) => (re.exec(String(t.frameUrl || '')) || [])[1]))).slice(0, 5),
+          tasks: all.length,
+        });
+      });
+      return [];
+    }
+    /* 整体没有 knowledgeid → 无法判断归属，沿用旧行为（全给），但记一笔 */
+    this._logThrottled('tasks_scope_noid', 30000, () => {
+      logger.warn('STATE', '任务点清单里没有任何 knowledgeid，无法判断归属（沿用旧行为）', { tasks: all.length });
+    });
+    return all;
   }
 
   /** 当前节第一个任务点的类型（没有任务点时为 unknown） */
@@ -3960,12 +5338,32 @@ class LearnMachine {
   }
 
   /** P1/P3/P4：定位目录下一节（跳过已完成），切换并等待加载。 */
-  async advanceSection(st) {
+  async advanceSection(st, lastOutcome) {
+    /* ★★ D-110：**记账收口点** —— 一次切节只记一次，只此一处。
+       以前是 16 个出口各自先写一次 this._countSectionOutcome({...}) 再 return，
+       于是 D-101 漏了 8 个出口 → 那 8 节在收尾里凭空消失，总数对不上目录，
+       而**每一处单看都是对的**。这种漏法只能靠"谁都别忘了"避免，那不是工程手段。
+
+       **为什么必须放在函数入口、而不是换节之后**：
+         pickNextSection() 要看 this.counters.sectionsCompleted 来判「是否到节数上限」。
+         旧代码在**调用之前**就已经记了账，所以判上限时这一节已经算进去了。
+         我第一版把收口点放在"真换节"那一刻（sec 替换之前）——
+         结果判上限时少算了一节 → 多切一节 → 自测 P4 立刻报
+         「达上限后进入了 2.2」。位置是语义的一部分，不是风格问题。
+
+       **传了原因才记账**：
+         · machine.js 内部 16 个出口**必须**传（门禁 Y3 静态检查，漏传就红）；
+         · 不传 = 「起跳」语义（run.js 启动时首次定位，不属于任何一节结束），
+           **不记账**。两种语义靠"传不传参数"区分开，不靠注释约定。 */
+    if (lastOutcome && typeof lastOutcome === 'object') {
+      this._countSectionOutcome(lastOutcome);
+    }
+
     const toc = st.toc;
     if (!toc || !toc.found) {
       this.failures += 1;
       logger.warn('ADVANCE', 'WARN P1 目录未识别，无法定位下一节', { layer: 0 });
-      return { progress: false, outcome: 'TOC_MISSING' };
+      return this._ret('TOC_MISSING');
     }
     const items = toc.items || [];
     /* ★ 当前节定位：以「引擎自己推进到的位置」为准，而不是目录里的 current class。
@@ -4015,12 +5413,50 @@ class LearnMachine {
     const bypassedDone = decision.skipped;
 
     if (decision.action === 'stop') {
+      /* ★★ D-115：收尾前**复核一次「本节真的做完了吗」**。
+         真机 12-05：11.3 的视频一帧没播，却以 `by:'chapter-quiz-skipped'` 结算成 skipped，
+         然后 `toc_end_reached` 被当成「正常收尾」写进 learn.json —— 一次「丢了 120 秒视频」
+         的事故，在报告里长得像「这门课跑完了」。
+         现在：要报收尾（toc_end_reached / toc_all_done），必须本节闸门通过；
+         过不去就报「还有活儿没干」，并且**不是**正常收尾（NORMAL_STOP 不含它）。 */
+      const END_REASONS = ['toc_end_reached', 'toc_all_done', 'all_done_or_no_target'];
+      const exitGate = END_REASONS.indexOf(decision.stopReason) >= 0
+        ? this._sectionExitGate(st)
+        : null;   /* 只对「收尾」理由复核；节数上限/跨章边界是有意的主动停，不该被它改写 */
+      if (exitGate && exitGate.ok === false) {
+        logger.error('ADVANCE', 'D-115：已到收尾点，但本节还有未完成的任务点 —— 不许报「正常收尾」', {
+          title: this._currentTitle,
+          wouldBe: decision.stopReason,
+          why: exitGate.by,
+          pendingKinds: (exitGate.sec && exitGate.sec.pendingKinds) || [],
+          finishedCount: exitGate.sec ? exitGate.sec.finishedCount : undefined,
+          total: exitGate.sec ? exitGate.sec.total : undefined,
+          mediaBy: exitGate.media ? exitGate.media.by : undefined,
+          note: '这条就是「跑完了但还差东西」的明确结论；请按 pendingKinds 核对该节',
+        });
+        this.stop('toc_end_unfinished');
+        return this._ret('ALL_DONE');
+      }
+      /* ★★ D-119：收尾闸门是"放行"但理由是「只剩策略性跳过的测验」时，
+         不许报 `toc_end_reached`（那句话读起来就是"这门课跑完了"）。
+         改报 `toc_end_quiz_skipped`：跑完了能跑的部分，剩的是需要人工决定的测验。 */
+      const stopReason = (exitGate && exitGate.by === 'chapter-quiz-policy')
+        ? 'toc_end_quiz_skipped'
+        : decision.stopReason;
+      if (exitGate && exitGate.by === 'chapter-quiz-policy') {
+        logger.warn('ADVANCE', 'D-119：已到收尾点，本节只剩章节测验（策略跳过）—— 需要人工决定是否作答', {
+          title: this._currentTitle,
+          wouldBe: decision.stopReason,
+          tocUnfinish: (this._currentTocItem(st) || {}).unfinish,
+          note: '引擎不自动答记分测验；这一节记为 skipped，不算 completed',
+        });
+      }
       if (decision.stopReason === 'chapter_boundary') {
         logger.info('ADVANCE', 'P4 当前章节已推进完毕（mode=current_chapter）', {
           skipped: bypassedDone, mode: this.cfg.mode,
         });
         this.stop('chapter_boundary');
-        return { progress: false, outcome: 'CHAPTER_BOUNDARY' };
+        return this._ret('CHAPTER_BOUNDARY');
       }
       if (decision.stopReason === 'max_sections_reached') {
         /* ★ D-078（复测第 6 条）：停止行本身也要有 completed / maxSections 对比，
@@ -4033,19 +5469,19 @@ class LearnMachine {
           current: this._currentTitle,
         });
         this.stop('max_sections_reached');   // P4：最大节数上限
-        return { progress: false, outcome: 'MAX_SECTIONS' };
+        return this._ret('MAX_SECTIONS');
       }
         /* ★ D-074（复测 C2）：停机前必须打一行，且两种收尾分得开。
            原来「后面还有节但全完成」与「后面已经没有节」合并成一个字符串，事后分不出来。 */
         logger.info('ADVANCE', '已到收尾点，停机', {
-          reason: decision.stopReason || 'all_done_or_no_target',
+          reason: stopReason || 'all_done_or_no_target',
           current: this._currentTitle,
           completed: this.counters.sectionsCompleted,
           skipped: this.counters.sectionsSkipped,
           maxSections: this.cfg && this.cfg.maxSections,
         });
-        this.stop(decision.stopReason || 'all_done_or_no_target');
-        return { progress: false, outcome: 'ALL_DONE' };
+        this.stop(stopReason || 'all_done_or_no_target');
+        return this._ret('ALL_DONE');
     }
 
     const target = decision.target;
@@ -4056,7 +5492,7 @@ class LearnMachine {
     if (!r.ok) {
       logger.warn('ADVANCE', '目录项点击失败', { title: target.title, reason: r.reason });
       this.failures += 1;
-      return { progress: false, outcome: 'TOC_CLICK_FAIL' };
+      return this._ret('TOC_CLICK_FAIL');
     }
     logger.info('ADVANCE', 'P1 已切换到下一节', { title: target.title, bypassedDone, layer: r.layer, note: r.note, mode: this.cfg.mode });
     /* ★ 分层：切节事实写进中间文件 */
@@ -4068,6 +5504,9 @@ class LearnMachine {
           sectionIndex: target.i,
           chapterId: target.chapterId || '',
           counters: this.counters,
+          /* ★ D-115：resume 也要跟着动 —— 否则「停在哪一节」只能等 stop() 才更新，
+             运行期间看到的永远是上一轮的位置（和 stopReason 同一个病）。 */
+          resume: this._resumeInfo(),
         });
       }
       busEmit('learn', 'section-advance', { title: target.title, index: target.i });
@@ -4076,54 +5515,19 @@ class LearnMachine {
     this._lastCurIdx = target.i;
     this._currentTitle = target.title;
     // 记住本节的 chapterId：重载页面时要用它（课程 URL 里的 chapterId 固定指向第一节）
+    /* ★★ D-109：换节 = **新建一个本节状态对象**，一处做成。
+       这里原来是 38 行手写清零，而且**拆成两段**（中间隔着 `_waitTarget`）。
+       拆开 + 手写 = 必然漏。D-105 就是漏了 `_startedVideoSrcs`：
+       上一节播过的 src 留在集合里，下一节没起播也被判「本次启动过」，
+       于是允许直接拿 `ended` 下「看完了」的结论 —— 进度跳着走。
+       现在清零不依赖任何人的记性：对象是新的，状态就是新的。 */
+    this.sec = createSectionState();
     this._currentChapterIdValue = target.chapterId || '';
-    this._videoSeenThisSection = false;
-    this._waitTicks = 0;
-    /* ★ D-039：换节了，本节的多视频账本必须清零，否则上一节的 objectid 会
-       让新节的候选被误判成「已经尝试过/已经播过」。 */
-    this._attemptedVideoIds = new Set();
-    this._startedVideoIds = new Set();
-    this._unstartableVideoIds = new Map();
-    this._videoEntryDone = new Map();       /* D-073：换节清「进节时平台是否已绿」快照 */
-    this._cardSwitchAt = 0;                 /* D-073：换节清换卡豁免窗口 */
-    this._sectionStuckSince = 0;            /* D-074：换节清「结不了论」计时 */
-    this._lastPlayingTime = 0;              /* D-076：换节清「上次播放位置」 */
-    this._quizDecisionKey = '';             /* D-083：换节重新允许打一次测验决策日志 */
-    this._quizNoTabKey = '';                /* D-083：换节重新允许打一次「没有测验标签」日志 */
-    this._lastPlayingKey = '';              /* D-079：换节清「上次播放的视频身份」 */
-    this._maxAdvanceThisSection = 0;        /* D-077：本节最大实际推进秒数 */
-    this._proactiveSnapTicks = 0;           /* D-078：主动快照的拍数计数 */
-    this._proactiveSnapDone = false;        /* D-078：本节已主动拍过快照 */
-    this._docSnapDone = false;              /* D-083：本节已落过 document 卡结构快照 */
-    this._quizDecisionKey = '';             /* D-083：本章测验决策日志的节流键 */
-    this._quizNoTabKey = '';               /* D-083：「没有测验标签」日志的节流键 */
-    this._maxProgressThisSection = 0;       /* D-077：本节最大进度百分比 */
-    this._videoEntryTime = new Map();       /* D-077：本节各视频的进节 currentTime */
-    this._videoEntryPct = new Map();        /* D-079：本节各视频的进节 progress（pct 增量用） */
-    this._throttleAt = new Map();           /* D-074：换节清日志限流表 */
     /* ★ 2026-10-31 真机（FNOS 3.4）：点了 3.4，但 knowledge/cards 播放器
        还是 3.3 那一份（772.2s），引擎只看到「有视频 + 有 duration」就当成就绪，
        于是把 3.3 当 3.4 看，最后 3.4 永远不记账，还来回重进。
        这里记下目标节，等加载时用 knowledgeid 校验播放器真的换了。 */
     this._waitTarget = { tocFrameId: toc.frameId, index: target.i, chapterId: target.chapterId || '', title: target.title };
-    this._staleLoadRetries = 0;
-    this._mutedTried = false;
-    // 切到下一节 → 章节测验标签状态重置（下一节属于新的一章，测验入口会变）
-    this._quizTabOpened = false;
-    this._quizTabWaitTicks = 0;
-    this._quizTabDoneFor = null;
-    /* 忽略计数归零：否则上一节忽略到阈值边缘，下一节会被过早判成「切下一节」 */
-    this._quizIgnoreTicks = 0;
-    // 切节重置播放停滞/恢复计数（新节的视频是新会话）
-    this._stallTicks = 0;
-    this._lastProgressTime = undefined;
-    this._resumeAttempts = 0;
-    this._lastVideoFrameId = null;
-    this._lastVideoKey = '';          /* D-080：视频身份（objectid/src），换视频判定用 */
-    this._lastVideoCurrentTime = undefined;
-    this._lastVideoDuration = undefined;
-    this._lastVideoSrc = '';
-    this._videoProgressTicks = 0;
     const loaded = await this.waitLoad(); // P1：切换后等待新页面加载完成
     return { progress: loaded, outcome: loaded ? 'SECTION_ADVANCED' : 'WAIT_LOAD_TIMEOUT' };
   }
@@ -4242,6 +5646,8 @@ class LearnMachine {
   }
 }
 
+/* ★ D-109：安装本节状态代理 —— 必须在类定义之后、导出之前执行一次。 */
+installSectionStateProxies(LearnMachine);
 module.exports = {
   NORMAL_STOP,
   LearnMachine

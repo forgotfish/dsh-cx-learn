@@ -60,6 +60,10 @@ function tableSelectors() {
 function looksLikeSelector(s) {
   if (!s || s.length > 160) return false;
   if (TAG_ONLY.test(s)) return false;
+  /* ★ D-097：以 '#' 结尾的不是 CSS 选择器（`cardsTab#` 这种是日志 note 的拼接前缀）。
+     原来的启发式只看「有没有 . # [」→ 把 'cardsTab#' 当成裸选择器，
+     逼得人给 note 改名 —— 那是让检查去改业务，方向反了。 */
+  if (/#$/.test(s)) return false;
   if (/^[^(),'"\s]*$/.test(s) === false && !/[.#\[][\w-]/.test(s)) return false;
   return /[.#\[]/.test(s) && /^[\w.#\[\]="*' -]+$/.test(s);
 }

@@ -76,7 +76,12 @@ function mkMachine(opts) {
   };
   const m = new E.LearnMachine(a, mkCfg(o.cfg));
   m.gatherState = async () => makeSt();
-  m.advanceSection = async () => { adv.calls += 1; return { progress: true, outcome: 'SECTION_ADVANCED' }; };
+  /* ★ D-110：记账已收口到 advanceSection 内部，桩掉它等于桩掉记账。
+     改成透传：真实记账照旧，只桩掉点击/等页。 */
+  const __realAdvance = m.advanceSection.bind(m);
+  m.advanceSection = async (st2, outcome) => { adv.calls += 1; return __realAdvance(st2, outcome); };
+  m.clickFound = async () => ({ ok: true, note: 'fake' });
+  m.waitLoad = async () => true;
 
   /* 本节 2 卡：CA（视频 1/1 绿）、CB（教学课件，0 条任务点） */
   m._cardCollect = {

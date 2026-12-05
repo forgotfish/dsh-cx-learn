@@ -637,6 +637,29 @@ function createMockAdapter(opts) {
     },
     async getText() { return 'mock'; },
     async isVideoEnded() { return { found: true, ended: S.cur >= S.dur, raw: snapVideo() }; },
+    /* ★ D-103：契约自检现在**真的会抛**（以前被空 catch 吞掉），所以测试替身
+       必须把契约里每个方法都补上，否则 run() 一进门就被自检拦住 —— 这正是自检该有的
+       效果：假 adapter 缺方法，和真 adapter 缺方法一样，都该在启动时响。
+       补的这几项对应契约新增的 typeInto + 四个多标签页方法。 */
+    async typeInto(frameId, kind, arg, text) {
+      S.clicks.push({ kind: 'typeInto:' + String(kind), arg, text: String(text == null ? '' : text), degraded: false });
+      return { ok: true };
+    },
+    async openTarget(url) {
+      S.opened = (S.opened || 0) + 1;
+      const id = 'mock-target-' + S.opened;
+      S.targets = S.targets || [];
+      S.targets.push({ id, url });
+      return { id, url };
+    },
+    async closeTarget(id) {
+      S.targets = (S.targets || []).filter((t) => t.id !== id);
+      return true;
+    },
+    async attachTarget(id) { S.attachedTargetId = id; return { engine: 'mock', targetId: id }; },
+    getTargetId() { return S.attachedTargetId || null; },
+    /* 契约里的生命周期方法，自检同样要过 —— 缺一个就当场被 assertAdapter 拦住。 */
+    async shutdown() { S.shutdownCalled = true; return true; },
     /* 截图坐标换算相关（Mock 只验证流程，不做真实几何） */
     async getFrameChain() { return ['mock-top', 'mock-child']; },
     async frameOrigin() { return { ox: 0, oy: 0, parts: [] }; },

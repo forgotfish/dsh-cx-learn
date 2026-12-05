@@ -7,7 +7,7 @@
 'use strict';
 
 const { createCdpAdapter } = require('../browser/cdp.js');
-const { CONTRACT, FatalStop, busEmit, fs, sleep } = require('../core/base.js');
+const { BUS, CONTRACT, FatalStop, busEmit, fs, sleep } = require('../core/base.js');
 const { CONFIG, mergeConfig, validateConfig } = require('../core/config.js');
 const { humanize, logBanner, logger } = require('../core/logging.js');
 const { openChapterAndWait, openCourseByClick, openSectionByClick, listTargets } = require('../courses.js');
@@ -60,8 +60,22 @@ async function run(overrides, options) {
   try {
     const adapter = (options && options.adapter) || createCdpAdapter(cfg);
     adapterRef = adapter
-    /* ★ 分层自检：契约不完整立刻暴露（注入的 Mock adapter 也一并检查） */
-    try { if (CONTRACT && CONTRACT.assertAdapter) CONTRACT.assertAdapter(adapter, 'run'); } catch (_) {}
+    /* ★★ D-094（2026-12-04）：看课流程也必须把 adapter 交给退出守卫。
+       修复前唯一的登记点是 login/index.js:50 —— 也就是说**只有扫码登录那一次**进程退出
+       会收浏览器；`run()`（看课）进程收到 SIGTERM 时 _activeAdapter 是 null，
+       浏览器内核原样留着，靠下一轮 /browser/restart 或宿主的孤儿清理兜底
+       （实测就是「点了停止，内核还在跑、端口还占着」）。
+       登记之后：CX_KEEP_BROWSER=1 → detach（保留会话，符合「停止≠关会话」），
+       否则 → shutdown。 */
+    try {
+      const guard = require('../browser/exit-guard.js');
+      if (guard && typeof guard.setActiveAdapter === 'function') guard.setActiveAdapter(adapter);
+    } catch (_) { /* 守卫不可用时不影响主流程 */ }
+    /* ★ 分层自检：契约不完整立刻暴露（注入的 Mock adapter 也一并检查）
+       ★ D-103：这里原来是 `try { assertAdapter(...) } catch (_) {}` —— **等于没检查**。
+       现在让它抛：缺方法就当场停，而不是跑到一半变成
+       「this.adapter.xxx is not a function」。 */
+    if (CONTRACT && CONTRACT.assertAdapter) CONTRACT.assertAdapter(adapter, 'run');
     busEmit('learn', 'run-start', { mode: cfg.mode, maxSections: cfg.maxSections });
 
     /* —— 前置检查 —— */
@@ -229,6 +243,27 @@ async function run(overrides, options) {
     const cur0 = st0.toc && st0.toc.items ? st0.toc.items.find((x) => x.current) : null;
     machine._currentTitle = (cur0 && cur0.title) || '当前节';
     machine._videoSeenThisSection = !!(st0.video && st0.video.found);
+    /* ★★ D-115：**开跑第一件事：把上一轮的结论清空**。
+       learn.json 是合并写的（state-bus.reportLearn 用 Object.assign），而
+       stopReason / resume / summary 只在 stop() 里写 —— 于是「正在看课」的那几个小时里，
+       文件里挂的是**上一轮**的结论。真机 12-05：8.4 节正常播放中，learn.json 却写着
+       `stopReason:"section_stuck"`，events.ndjson 里两条 stop 事件的时间戳都是前一天 11:49。
+       读的人（包括我自己）会拿它当现状判断，这是「数据有但说反话」，比没有更坏。
+       这里显式写 null：合并语义下 null 就是「清空」，宿主侧 `if (learn.stopReason)`
+       也会因此保持 false，不会把旧结论顶上去。 */
+    try {
+      if (BUS && BUS.reportLearn) {
+        BUS.reportLearn({
+          phase: 'running',
+          stopReason: null,
+          resume: null,
+          summary: null,
+          suspectResult: false,
+          section: machine._currentTitle,
+          startedAt: new Date().toISOString(),
+        });
+      }
+    } catch (_) { /* 清空失败不影响主流程（下一轮 stop() 仍会写正确的值） */ }
     /* ★★ 2026-10-30 修：起点不再依赖「学习通上次打开的节」。
        实测症状：昨天播到 3.3 的 98%，今天每次启动都从 1.1 重来。
        原因：current 标记（posCatalog_active）表示「上次打开的节」，登录后重新
@@ -323,6 +358,29 @@ async function run(overrides, options) {
         step = { progress: false, outcome: 'TICK_EXCEPTION' };
       }
       if (machine.stopReason) break;
+      /* ★ D-099（真内核 + 假平台复现）：**progress 只表示「真的往前走了」**。
+         历史包袱：一批「等待 / 没做成」的返回值（RESUME_PENDING、CARD_SWITCH_SETTLE、
+         DOC_TASK_WAITING、DOC_SCROLL_NOOP、DOC_TASK_ERROR）都报 progress:true，
+         于是下面 `machine.failures = 0` 每两拍把上一拍的失败清零 →
+         `failures >= maxConsecutiveFailures` 与 `consecutiveNonProgress >= max*3`
+         **两道防呆同时失效**，视频起不来时可以一直转到 maxRuntime。
+         现在这些返回值改成 `waiting:true`，在这里统一按「有意等待」处理：
+         清零「无进展」计数、**不动** failures、并用专用上限 maxWaitTicks 收口。 */
+      if (step.waiting === true) {
+        consecutiveNonProgress = 0;
+        consecutiveWaitConfirm += 1;
+        const capW = Number(cfg.safety.maxWaitTicks) || 900;
+        if (consecutiveWaitConfirm >= capW) {
+          logger.error('LOOP', '有意等待超过上限，停止（wait_timeout）', {
+            outcome: step.outcome, ticks: consecutiveWaitConfirm, cap: capW,
+            failures: machine.failures,
+          });
+          machine.stop('wait_timeout');
+          break;
+        }
+        await humanize.pollDelay();
+        continue;
+      }
       if (step.progress) {
         machine.failures = 0;
         consecutiveNonProgress = 0;
@@ -435,6 +493,17 @@ async function run(overrides, options) {
     result.dialogsDismissed = machine.counters.dialogsDismissed;
     /* ★ D-083：独立测验小节「本来能答但红线挡了」的计数，单独上报，别混进 skipped 里看不出来。 */
     result.skippedQuizUnsupported = machine.counters.skippedQuizUnsupported || 0;
+    /* ★ D-086（B）：语义化结论必须一路带到最外层。
+       否则 CLI/界面还是只有 completed/skipped 两个数，用户照样读成「刷完了」。 */
+    try {
+      result.summary = machine.summary ? machine.summary() : null;
+      result.suspectResult = !!machine.suspectResult;
+      result.outcomes = (machine.outcomes || []).slice(-50);
+      if (result.suspectResult) {
+        result.ok = false;   /* 可疑轮次不许退出码/结论显示为成功 */
+        result.suspectNote = '本轮没有真播任何一节，也没有可信的「早就完成」证据 —— 不能当作刷课成功';
+      }
+    } catch (_) { /* ignore */ }
   }
   result.elapsedMs = Date.now() - started;
   result.logs = logger.tail(40);
@@ -443,12 +512,21 @@ async function run(overrides, options) {
     sectionsCompleted: result.sectionsCompleted, sectionsSkipped: result.sectionsSkipped,
     quizzesAnswered: result.quizzesAnswered, dialogsDismissed: result.dialogsDismissed,
     skippedQuizUnsupported: result.skippedQuizUnsupported || 0,
+    /* ★ D-086：把语义分桶打到收尾行 —— 这是用户唯一一定会看的一行 */
+    summary: result.summary || undefined,
+    suspectResult: result.suspectResult || undefined,
     elapsedMs: result.elapsedMs
   });
   return result;
 }
 
 module.exports = {
-  activeMachine,
+  /* ★ D-104：这里原来写的是 `activeMachine,` —— **对象字面量在模块加载那一刻
+     就把 null 拷进去了**，之后给变量赋值不会更新已导出的引用。
+     所以「外部拿 activeMachine 永远是 null」不是巧合，是必然：
+     它导出的是初始值，不是活变量。
+     改用 getter 才是「活的」：谁读，就读当时的机器。
+     用途举例：宿主进程收到停止请求时，要能拿到当前正在跑的那台机器。 */
+  get activeMachine() { return activeMachine; },
   run
 };

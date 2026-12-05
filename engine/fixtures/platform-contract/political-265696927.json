@@ -1,0 +1,93 @@
+{
+  "_provenance": {
+    "what": "平台契约样本：2026-12-02 真机跑课时探针实际读到的数据（判据层的输入）",
+    "course": "265696927 新时代中国特色社会主义理论与实践【2026-2027（1）】",
+    "whereFrom": "engine/.state/diagnostics/*-card_structure-*.json（D-084 落盘的结构快照）",
+    "note": "这不是 DOM 原始 HTML dump —— 本文件只保留判据真正用到的字段，避免把整页噪声带进仓库。若要复现更细的 DOM，请用真机重跑并带 --export-repro。",
+    "capturedAt": "2026-12-02T09:23:34Z ~ 09:29:13Z",
+    "groundTruth": "平台目录（人工截图核对）：1.1~1.4 绿勾=已完成；2.1/2.2/2.3/3.1/3.2/3.3 橙色「1」=还有未完成任务点。",
+    "whyItMatters": "旧判定只看页内类名 ans-job-finished 就判完成，导致 22 节一节没播，收尾还报 0 错误。"
+  },
+  "sections": [
+    {
+      "id": "2.1",
+      "title": "2.1 当代中国发展进步的根本方向",
+      "chapterId": "1204559755",
+      "platformTruth": "unfinished",
+      "tocItem": { "chapterId": "1204559755", "unfinish": 1, "taskTotal": 2, "done": false },
+      "tasks": [
+        { "kind": "document", "finished": false, "objectid": "ecbbdfdaa743a294cdeaae2fcefa32ee", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559755" },
+        { "kind": "video", "finished": true, "objectid": "404ca2493431ce109b48f495f02e38b5", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559755" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 3.4 },
+      "expect": { "done": false, "by": "page-done-vetoed-by-toc" }
+    },
+    {
+      "id": "2.2",
+      "title": "2.2 我国发展新的历史方位",
+      "chapterId": "1204559760",
+      "platformTruth": "unfinished",
+      "tocItem": { "chapterId": "1204559760", "unfinish": 1, "taskTotal": 2, "done": false },
+      "tasks": [
+        { "kind": "document", "finished": false, "objectid": "2a7b577349681e4c58c3b2fc9778ed56", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559760" },
+        { "kind": "video", "finished": true, "objectid": "4c5776b24edbe3f260f967a606a0fd6a", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559760" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 0.3 },
+      "expect": { "done": false, "by": "page-done-vetoed-by-toc" }
+    },
+    {
+      "id": "2.3",
+      "title": "2.3 开创新时代中国特色社会主义新局面",
+      "chapterId": "1204559761",
+      "platformTruth": "unfinished",
+      "tocItem": { "chapterId": "1204559761", "unfinish": 1, "taskTotal": 5, "done": false },
+      "tasks": [
+        { "kind": "document", "finished": false, "objectid": "6b3d29972113f66fe9726f3fc2a89821", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559761" },
+        { "kind": "video", "finished": true, "objectid": "a119678db0c8773e08b53473924c3ff9", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559761" },
+        { "kind": "document", "finished": false, "objectid": "81c382da98fd5272c0ccb0793a3e894f", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559761" },
+        { "kind": "video", "finished": true, "objectid": "3530e520b7eabef80ca3a339fc33756f", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559761" },
+        { "kind": "quiz", "finished": true, "objectid": "", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559761" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 0.8 },
+      "expect": { "done": false, "by": "page-done-vetoed-by-toc" }
+    },
+    {
+      "id": "6.5",
+      "title": "6.5 建设社会主义文化强国",
+      "chapterId": "1204559780",
+      "platformTruth": "unfinished",
+      "tocItem": { "chapterId": "1204559780", "unfinish": 1, "taskTotal": 2, "done": false },
+      "tasks": [
+        { "kind": "document", "finished": false, "objectid": "d0000000000000000000000000000005", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559780" },
+        { "kind": "video", "finished": true, "objectid": "v0000000000000000000000000000005", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559780" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 12 },
+      "expect": { "done": false, "by": "page-done-vetoed-by-toc" }
+    },
+    {
+      "id": "1.1-done",
+      "title": "1.1（平台绿勾，真完成）",
+      "chapterId": "1204559751",
+      "platformTruth": "finished",
+      "tocItem": { "chapterId": "1204559751", "unfinish": 0, "taskTotal": 1, "done": true },
+      "tasks": [
+        { "kind": "video", "finished": true, "objectid": "v00000000000000000000000000000a1", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559751" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 0 },
+      "expect": { "done": true, "by": "toc-unfinish-zero" }
+    },
+    {
+      "id": "d073-regression",
+      "title": "1.3（D-073 案例：进节就 85.9%，真看过，不许重播）",
+      "chapterId": "1204559753",
+      "platformTruth": "finished",
+      "tocItem": { "chapterId": "1204559753", "unfinish": 1, "taskTotal": 2, "done": false },
+      "tasks": [
+        { "kind": "document", "finished": false, "objectid": "d0000000000000000000000000000003", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559753" },
+        { "kind": "video", "finished": true, "objectid": "v0000000000000000000000000000003", "frameUrl": "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?knowledgeid=1204559753" }
+      ],
+      "video": { "found": true, "ended": false, "progress": 85.9 },
+      "expect": { "done": true, "by": "page-video-task-finished" }
+    }
+  ]
+}

@@ -14,8 +14,8 @@
  *   Q1 quiz 红线：action 恒 never，但 reason 必须说清开关状态
  *   Q2 无视频 quiz 小节：计入 skippedQuizUnsupported，且开关开着时打冲突告警
  *   Q3 测验决策日志：tabPresent=false 也给出 decision=no-quiz-tab（可证伪）
- *   Q4 document 卡片：noTarget 时自动落快照，带 cardDom；同节只落一张
- *   Q5 停机定位：_resumeInfo 给出第几项/共几项/剩几项，且写进 learn.json
+ *   Q4 cardDom 摘要仍在；落盘职责已按 D-084 挪到「卡片挂载」（详见 d084）
+ *   Q5 停机定位：_resumeInfo 给出第几项/共几项，且写进 learn.json（D-084：done/remaining → tocDone/tocRemaining）
  *
  * 用法：node engine/d083-observability.test.cjs
  * ==========================================================================*/
@@ -198,11 +198,9 @@ function quizInventory() {
   }
 
   /* ================================================================== Q4 */
-  console.log('== Q4. document 卡片：noTarget 时自动落快照（带 cardDom），同节只落一张 ==');
+  console.log('== Q4. cardDom 摘要仍在（采集点已按 D-084 挪到「卡片挂载」，见 d084）==');
   {
-    const a = fakeAdapter();
-    const m = new E.LearnMachine(a, cfg);
-    m._currentTitle = '1.5 教学课件节';
+    const m = new E.LearnMachine(fakeAdapter(), cfg);
     m._lastCardDom = {
       attach: 1,
       nodes: [
@@ -211,28 +209,13 @@ function quizInventory() {
         { d: 2, tag: 'span', cls: 'ans-doc-title', mod: '' },
       ],
     };
-    m._lastInventory = { at: Date.now(), tasks: [{ kind: 'document', finished: false, label: '' }] };
-
-    const p1 = await m._captureDocumentCardSnapshot(state(), { title: '教学课件' }, 'card-abc');
-    ok(!!p1 && fs.existsSync(p1), '★ 快照文件已落盘（' + String(p1) + '）');
-    const j = JSON.parse(fs.readFileSync(p1, 'utf8'));
-    ok(j.reason === 'document_card_seen', 'reason=document_card_seen');
-    ok(!!j.cardDom && Array.isArray(j.cardDom.nodes), '★ 快照里带 cardDom（复现包可直接用）', JSON.stringify(j.cardDom && j.cardDom.nodes.length));
-    ok(j.cardDom.nodes.length === 3, 'cardDom 节点数与现场一致（3）');
-    ok(j.tasks.length === 1 && j.tasks[0].kind === 'document', '任务点类型保留 document');
-    ok(typeof j.counters === 'object' && j.counters !== null, '带 counters（便于对照）');
-
-    const p2 = await m._captureDocumentCardSnapshot(state(), { title: '教学课件' }, 'card-abc');
-    ok(p2 === '', '★ 同一节第二次调用不再落盘（防刷盘）');
-
-    m._docSnapDone = false;
-    const p3 = await m._captureDocumentCardSnapshot(state(), { title: '教学课件' }, 'card-xyz');
-    ok(!!p3 && p3 !== p1, '换节后可再落一张');
-
-    ok(!!m._cardDomSummary(), '★ _cardDomSummary 有输出');
+    ok(!!m._cardDomSummary(), '★ _cardDomSummary 有输出（noTarget 的 warn 仍然带它）');
     const sum = m._cardDomSummary();
     ok(sum.iframes === 1, '摘要统计出 1 个 iframe（实际 ' + sum.iframes + '）');
     ok(/iframe/.test(sum.tags), '摘要 tags 含 iframe（' + sum.tags + '）');
+    /* 落盘职责已经交给 D-084 的 _captureCardSnapshot（按 cardid 去重），
+       这里只钉住「旧入口不存在」，防止两条路径并存造成重复写盘。 */
+    ok(typeof m._captureDocumentCardSnapshot === 'undefined', '★ 旧的按节去重入口已移除（避免与 D-084 双写）');
   }
 
   /* ================================================================== Q5 */
@@ -253,8 +236,8 @@ function quizInventory() {
     ok(r.section === '1.11.3 变化之巨', 'section 正确');
     ok(r.index === 21, '★ index 是 1-based（20 → 21，实际 ' + r.index + '）');
     ok(r.total === 25, 'total=25（实际 ' + r.total + '）');
-    ok(r.done === 18, 'done=18（实际 ' + r.done + '）');
-    ok(r.remaining === 7, 'remaining=7（实际 ' + r.remaining + '）');
+    ok(r.tocDone === 18, 'tocDone=18（平台视角，实际 ' + r.tocDone + '）');
+    ok(r.tocRemaining === 7, 'tocRemaining=7（实际 ' + r.tocRemaining + '）');
     ok(typeof r.elapsedMs === 'number', 'elapsedMs 是数字');
 
     /* 反例：目录读不到时不能炸 */
@@ -274,8 +257,8 @@ function quizInventory() {
     ok(fs.existsSync(learnPath), 'learn.json 已写入（' + learnPath + '）');
     const learn = JSON.parse(fs.readFileSync(learnPath, 'utf8'));
     ok(!!learn.resume, '★ learn.json 里有 resume 段');
-    ok(learn.resume.index === 21 && learn.resume.remaining === 7,
-      'resume 内容正确（index=' + (learn.resume && learn.resume.index) + ' remaining=' + (learn.resume && learn.resume.remaining) + '）');
+    ok(learn.resume.index === 21 && learn.resume.tocRemaining === 7,
+      'resume 内容正确（index=' + (learn.resume && learn.resume.index) + ' tocRemaining=' + (learn.resume && learn.resume.tocRemaining) + '）');
     ok(learn.stopReason === 'LOGIN_REQUIRED', 'stopReason 一并落盘');
 
     const tail = JSON.stringify(E.logger.tail(40));

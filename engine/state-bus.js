@@ -48,10 +48,28 @@ try {
  *   现在测试一律把 CX_STATE_DIR 指到临时目录，生产状态不再被动过。
  *   未设置时行为与以前完全一致（相对插件根目录）。 */
 const ROOT = path.resolve(__dirname, '..');
-const STATE_ROOT = process.env.CX_STATE_DIR
-  ? path.resolve(process.env.CX_STATE_DIR)
-  : ROOT;
-const abs = (rel) => path.resolve(STATE_ROOT, rel);
+
+/**
+ * 状态根目录：**每次调用时**读 `CX_STATE_DIR`，不在模块加载时快照。
+ *
+ * ★★ D-118（2026-12-05，真机污染现场）：原来是
+ *     `const STATE_ROOT = process.env.CX_STATE_DIR ? ... : ROOT;`
+ *   —— 模块被 require 的那一刻就把根目录定死了。于是只要测试/脚本
+ *   **先 require 引擎、后设 CX_STATE_DIR**（很容易写出来的顺序），
+ *   那些用例的 `stop()` / `reportLearn()` 就全部写进**生产** `engine/.state/`。
+ *   实测代价：`d115` 把自己夹具的假数据写进生产 `learn.json`
+ *   （留下 `outcomes[0].note="test"`、`resume.total=1`、三条 3 毫秒内的
+ *   stop 事件），`d073` 同样有前几组用例落在生产目录。
+ *
+ *   这不是「某个测试忘了设环境变量」，而是**顺序敏感**这种设计缺陷：
+ *   同样的代码，语句调换一下就从"隔离"变成"污染"，而且两种都静默成功。
+ *   改成惰性解析后，顺序不再有意义 —— 谁在什么时候设，就在什么时候生效。
+ */
+function stateRoot() {
+  const raw = process.env.CX_STATE_DIR;
+  return raw ? path.resolve(raw) : ROOT;
+}
+const abs = (rel) => path.resolve(stateRoot(), rel);
 
 function ensureDir(file) {
   try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch (_) {}

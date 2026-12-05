@@ -53,8 +53,9 @@ async function runLogin(overrides) {
   let loginOk = false;
   /* ★ 分层自检：adapter 必须完整实现 adapter-contract.js 里的契约。
      浏览器层加方法不会影响业务层；删/改已有方法会在这里立刻暴露，
-     而不是跑到一半才 undefined。 */
-  try { if (CONTRACT && CONTRACT.assertAdapter) CONTRACT.assertAdapter(adapter, 'runLogin'); } catch (_) {}
+     而不是跑到一半才 undefined。
+     ★ D-103：原来是 `try { ... } catch (_) {}` —— 吞掉了，等于没自检。现在让它抛。 */
+  if (CONTRACT && CONTRACT.assertAdapter) CONTRACT.assertAdapter(adapter, 'runLogin');
   try {
     await adapter.ensureBrowser();
 
@@ -315,6 +316,27 @@ async function runLogin(overrides) {
       timeoutMs: L.timeoutMs,
       pollMs: 2000,
       onUrl: (u) => { url = u },
+      /* ★ D-087：页内换码失败时的兜底 —— 整页重载登录页，必然得到新 uuid。
+         2026-12-03 真机：新布局不显示「二维码已失效」文案，页内换码连试 5 次全失败，
+         屏幕上一直是废码，主人扫了两次程序都检测不到。 */
+      reloadLoginPage: async () => {
+        try {
+          await adapter.navigate(L.loginUrl)
+          await sleep(1500)
+          try { await adapter.clearExtraHeaders() } catch (_) { /* ignore */ }
+          const ok2 = await switchToQrMode(adapter, L)
+          await sleep(1200)
+          /* ★ 这里只能用 adapter.screenshot 直接拍：
+             safeShot 是 login-flow.js 里的局部函数，本文件作用域里没有。
+             第一版照抄了那个名字 → 运行时报 "safeShot is not defined"，
+             整个换码兜底直接失效（真机日志 12:34:57 reload-failed）。 */
+          try { await adapter.screenshot(shotPath) } catch (_) { /* 拍不到不影响登录 */ }
+          logger.log('LOGIN', 'INFO', '已整页重载登录页并切回扫码模式（D-087）', { switched: ok2 })
+          return { ok: true, qrBornAt: Date.now() }
+        } catch (e) {
+          return { ok: false, detail: String((e && e.message) || e).slice(0, 160) }
+        }
+      },
     });
 
     if (!flow.ok) {
@@ -326,7 +348,27 @@ async function runLogin(overrides) {
     }
 
     // 3) 成功 → 回个人空间二次验证（真扫成功才允许写 verified）
-    await adapter.navigate(L.homeUrl);
+    /* ★ D-113：这次导航**必须容错**。2026-12-04 真机：扫码确认后导航个人空间
+       收到 net::ERR_HTTP_RESPONSE_CODE_FAILURE（HTTP 500），裸 await 直接把整条
+       登录流程抛出去 —— 用户明明已经登录成功，却看到「登录失败」。
+       导航失败只说明**这一次没法用它做判据**，不等于没有登录态：
+       先重试一次，仍失败就落回登录页并继续二次验证（下面的 URL 判定仍然只认事实）。 */
+    let verifyNavErr = '';
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await adapter.navigate(L.homeUrl);
+        verifyNavErr = '';
+        break;
+      } catch (e) {
+        verifyNavErr = String((e && e.message) || e).slice(0, 120);
+        logger.log('LOGIN', 'WARN', '二次验证导航到个人空间失败', { attempt, err: verifyNavErr });
+        if (attempt < 2) await sleep(1500);
+      }
+    }
+    if (verifyNavErr) {
+      /* 落回登录页：错误页上什么都读不出来，留在那里等于把流程弄死 */
+      try { await adapter.navigate(L.loginUrl) } catch (_) { /* ignore */ }
+    }
     await sleep(2500);
     let verifyUrl = await adapter.getCurrentUrl();
     if (!isLoginHost(verifyUrl)) {
@@ -334,6 +376,17 @@ async function runLogin(overrides) {
       await sleep(3000);
       verifyUrl = await adapter.getCurrentUrl();
       if (!isLoginHost(verifyUrl)) {
+        /* ★ D-113：导航失败引起的「不在已登录域」不能判成登录失败 —— 那会把
+           一次网络抖动升级成「用户白扫一次」。只有**导航成功却仍停在登录页**
+           才是真的验证失败。 */
+        if (verifyNavErr) {
+          await adapter.screenshot(shotPath);
+          logger.log('LOGIN', 'ERROR', '扫码后无法完成二次验证（导航失败），按未确认处理，保留登录页等待重扫', {
+            url: String(verifyUrl).slice(0, 120), err: verifyNavErr,
+          });
+          writeResult({ ok: false, verified: false, reason: 'verify_unreachable', url: String(verifyUrl).slice(0, 200), err: verifyNavErr });
+          return { ok: false, reason: 'verify_unreachable', screenshot: shotPath };
+        }
         await adapter.screenshot(shotPath);
         logger.log('LOGIN', 'ERROR', '扫码后回到个人空间仍停留在登录页，判定验证失败', { url: String(verifyUrl).slice(0, 120) });
         writeResult({ ok: false, verified: false, reason: 'verify_failed', url: String(verifyUrl).slice(0, 200) });
@@ -341,14 +394,26 @@ async function runLogin(overrides) {
       }
     }
     await adapter.screenshot(shotPath);
-    writeResult({ ok: true, verified: true, already: false, url: String(verifyUrl).slice(0, 200), screenshot: shotPath });
+    /* ★ D-106：登录成功之后，那张图**已经没有用了**——它是登录页（含二维码/会话入口）。
+       留着它只会在磁盘上堆一份长期有效的入口截图，而 CI/交接/打包时最容易被顺手带走。
+       所以成功即清：删掉图，并把路径从 result.json 里去掉（路径本身含本机用户名）。
+       失败时**保留**（那是排查证据，且二维码已过期）。 */
+    let shotSaved = shotPath;
+    try {
+      fs.unlinkSync(shotPath);
+      shotSaved = '';
+      logger.info('LOGIN', '登录成功后已删除登录页截图（D-106：二维码不再留盘）', {
+        path: shotPath.replace(/[^\\\/]+$/, '<removed>'),
+      });
+    } catch (_) { /* 删不掉不影响登录结果 */ }
+    writeResult({ ok: true, verified: true, already: false, url: String(verifyUrl).slice(0, 200), screenshot: shotSaved });
     loginOk = true;
     logger.log('LOGIN', 'INFO', L.ephemeral
       ? '登录成功并已验证（一次性模式：本次任务结束后登录态即销毁，下次需重新扫码）'
       : '登录成功并已验证，登录态已保存到 profile（后续任务自动复用）', {
-      screenshot: shotPath, elapsedMs: Date.now() - started
+      screenshot: shotSaved, elapsedMs: Date.now() - started
     });
-    return { ok: true, already: false, screenshot: shotPath };
+    return { ok: true, already: false, screenshot: shotSaved };
   } finally {
     /* ★★ 一次性模式下，**只有登录成功**才保持浏览器运行。
        原因（实测回归）：超星登录成功后，UID/_uid/uf/vc3 这些是**会话级 cookie**，
@@ -388,8 +453,19 @@ async function runLogin(overrides) {
  *     独立进程，必须共享同一个 profile 才能复用登录态。
  *   - 生命周期由宿主控制：点「开始登录」时创建，看课任务结束时删除。
  *   - 只有 login.ephemeral 为真时生效；关闭时沿用 cx-learn/browser-profile 长期复用。
+ *
+ * ★★ D-115（2026-12-05，真机事故）：**这个目录现在可以被 `CX_EPHEMERAL_ROOT` 指走**。
+ *   起因：`engine/d084-capture-points.test.cjs` 的 P1 直接调
+ *   `ensureEphemeralProfile()` + `cleanupEphemeralProfile()`，而这两个函数操作的是
+ *   **上面这个固定生产目录** —— 于是「跑一次全量测试」等于「把主人刚扫好的登录态删掉」。
+ *   当天实测：全量测试跑完，内核 pid 17092 消失、profile 目录被清空，必须重新扫码。
+ *   更糟的是它**平时看不出来**：内核还活着时 rm 撞 EPERM，测试报一条
+ *   「临时 profile 删除失败」的假红，掩盖了「这个测试本来就不该碰生产目录」。
+ *   现在测试用 `CX_EPHEMERAL_ROOT` 指向自己的临时目录，生产目录只有真机流程会碰。
  */
-const EPHEMERAL_ROOT = path.join(os.tmpdir(), 'cx-learn-ephemeral');
+const EPHEMERAL_ROOT = process.env.CX_EPHEMERAL_ROOT
+  ? path.resolve(String(process.env.CX_EPHEMERAL_ROOT))
+  : path.join(os.tmpdir(), 'cx-learn-ephemeral');
 const EPHEMERAL_DIR = path.join(EPHEMERAL_ROOT, 'session');
 
 /** 返回一次性 profile 目录（不存在则创建）。 */
@@ -402,14 +478,66 @@ function ensureEphemeralProfile() {
   return EPHEMERAL_DIR;
 }
 
-/** 删除一次性 profile（幂等）。登录态彻底销毁，下次必须重新扫码。 */
-function cleanupEphemeralProfile() {
+/** 同步睡 ms 毫秒（不引入依赖：Atomics.wait 在 Windows/Linux 都可靠）。 */
+function sleepSync(ms) {
   try {
-    fs.rmSync(EPHEMERAL_DIR, { recursive: true, force: true });
-    logger.log('LOGIN', 'INFO', '临时 profile 已删除（登录态不再留存，下次需重新扫码）', { dir: EPHEMERAL_DIR });
-  } catch (e) {
-    logger.log('LOGIN', 'WARN', '临时 profile 删除失败，请手动清理', { dir: EPHEMERAL_DIR, err: String((e && e.message) || e).slice(0, 120) });
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, Math.max(0, Number(ms) || 0));
+  } catch (_) { /* ignore */ }
+}
+
+/** purge 失败标记：下次启动前由宿主补清（D-084，复测 §7.3）。 */
+function purgeMarkerPath() {
+  const base = process.env.CX_STATE_DIR || path.join(__dirname, '..', '..', '.state');
+  return path.join(base, 'purge-pending.json');
+}
+
+/** purge 重试间隔（毫秒）。默认与宿主侧一致；测试可用 CX_PURGE_RETRY_DELAYS=1,1 压缩等待。 */
+function purgeRetryDelays() {
+  const raw = String(process.env.CX_PURGE_RETRY_DELAYS || '').trim();
+  if (raw) {
+    const list = raw.split(',').map((x) => Number(x)).filter((n) => Number.isFinite(n) && n >= 0);
+    if (list.length) return list;
   }
+  return [200, 400, 800, 1600, 3200, 5000, 5000, 5000];
+}
+
+/**
+ * 删除一次性 profile（幂等）。登录态彻底销毁，下次必须重新扫码。
+ *
+ * ★ D-084（复测 §7.3）：原实现是**单次 rmSync + 打一行「请手动清理」**，
+ * 而复测是在「换账号 → 没扫码 → 2 秒 FATAL」这条**快速退出**路径上撞到的：
+ * 内核刚被杀，文件句柄还没释放，第一次 rm 必然 EPERM；进程紧接着退出，
+ * 于是既没有退避、也没有落标记 —— 下一次带着过期 cookie 启动。
+ *
+ * 现在与宿主侧 `purgeEphemeralProfile()` 对齐：退避重试 → 仍失败就落
+ * `purge-pending.json`（宿主 `purgePendingOnStart()` 会读这个路径）。
+ */
+function cleanupEphemeralProfile() {
+  const marker = purgeMarkerPath();
+  const delays = purgeRetryDelays();
+  let lastErr = '';
+  for (let i = 0; i <= delays.length; i += 1) {
+    try {
+      fs.rmSync(EPHEMERAL_DIR, { recursive: true, force: true });
+      try { fs.unlinkSync(marker); } catch (_) { /* 没有标记是正常情况 */ }
+      logger.log('LOGIN', 'INFO', '临时 profile 已删除（登录态不再留存，下次需重新扫码）', { dir: EPHEMERAL_DIR });
+      return true;
+    } catch (e) {
+      lastErr = String((e && (e.code || e.message)) || e);
+      if (i < delays.length) sleepSync(delays[i]);
+    }
+  }
+  logger.log('LOGIN', 'WARN', '临时 profile 删除失败，已记标记待下次启动前补清', {
+    dir: EPHEMERAL_DIR, err: lastErr.slice(0, 120), marker,
+  });
+  try {
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify({
+      dir: EPHEMERAL_DIR, at: new Date().toISOString(), lastErr, from: 'engine',
+    }, null, 1), 'utf8');
+  } catch (_) { /* 标记写不进不阻塞退出 */ }
+  return false;
 }
 
 
