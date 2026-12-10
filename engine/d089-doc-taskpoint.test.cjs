@@ -95,11 +95,7 @@ console.log('\n== D6 文档任务点反复做不掉 → 必须停机并说清，
   ok(/docTaskMaxTries/.test(mSrc), '有次数上限，不会把页面点乱');
   ok(/docTaskRetryGapMs/.test(mSrc), '有节流间隔，等平台记账');
 
-  /* 关键顺序：文档检查必须在 advanceSection 之前 */
-  const idxDoc = mSrc.indexOf('const docStep = await this._ensureDocTasksDone(st);');
-  const idxAdv = mSrc.indexOf('本节视频任务已完成（测验按策略跳过），直接切下一节');
-  ok(idxDoc > 0 && idxAdv > 0, '两处代码都存在');
-  ok(idxDoc < idxAdv, '★ 文档检查在切节之前（顺序反了就等于没做）');
+  // 切节顺序由 chapter-flow 中的 d126-document-debt-prevents-video-settlement 验证。
 }
 
 console.log('\n' + (fails.length ? '== 失败 ' + fails.length + ' 项 ==' : '== 全部通过（' + pass.length + ' 项）=='));

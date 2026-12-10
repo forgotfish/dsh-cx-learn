@@ -1,0 +1,1193 @@
+{
+  "scenarios": [
+    {
+      "id": "d125-partial-save",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            -1
+          ],
+          "expect": {
+            "by": "quiz-partial-saved",
+            "completed": 0,
+            "stop": "toc_end_unfinished",
+            "reportedAllAnswered": false,
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockSave"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "d125-dry-run",
+      "policy": {
+        "quiz": "save",
+        "ai": true,
+        "dryRun": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "by": "quiz-dry-run",
+            "completed": 0,
+            "stop": "toc_end_unfinished",
+            "reportedAllAnswered": false,
+            "clicks": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "d125-all-saved",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "stop": "toc_end_reached",
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockOption",
+              "quizBlockSave"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "d069-d120-union-cannot-cut-playing-video",
+      "policy": {
+        "quiz": "skip",
+        "ai": false
+      },
+      "multi": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 88
+          },
+          "seedOtherCard": true,
+          "startVideo": true,
+          "expect": {
+            "outcome": "PLAYING",
+            "stop": null,
+            "records": 0,
+            "clicks": [],
+            "waiting": false
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 97
+          },
+          "expect": {
+            "outcome": "PLAYING",
+            "stop": null,
+            "records": 0,
+            "clicks": [],
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "d124-mounts-after-first-observation",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "multi": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "seedOtherCard": true,
+          "expect": {
+            "outcome": "WAIT_QUIZ_MOUNT",
+            "stop": null,
+            "records": 0,
+            "clicks": [],
+            "waiting": true
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "advanceMs": 20000,
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "outcome": "CHAPTER_QUIZ_OPENED",
+            "stop": null,
+            "records": 0,
+            "clicks": []
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "stop": "toc_end_reached",
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockOption",
+              "quizBlockSave"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "navigation-retry-records-section-once",
+      "policy": {
+        "quiz": "skip",
+        "ai": false
+      },
+      "next": true,
+      "navFailures": 1,
+      "steps": [
+        {
+          "unfinish": 0,
+          "tasks": [],
+          "expect": {
+            "outcome": "TOC_CLICK_FAIL",
+            "records": 1,
+            "clicks": [
+              "tocItem"
+            ]
+          }
+        },
+        {
+          "unfinish": 0,
+          "tasks": [],
+          "expect": {
+            "outcome": "SECTION_ADVANCED",
+            "records": 1,
+            "clicks": [
+              "tocItem"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "d124-quiz-mount-timeout-defers-to-human",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "multi": true,
+      "quizReachableGraceMs": 1000,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "seedOtherCard": true,
+          "expect": {
+            "outcome": "WAIT_QUIZ_MOUNT",
+            "stop": null,
+            "records": 0,
+            "clicks": [],
+            "waiting": true
+          }
+        },
+        {
+          "unfinish": 1,
+          "advanceMs": 1200,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "expect": {
+            "by": "chapter-quiz-unreachable",
+            "stop": "toc_end_quiz_unreachable",
+            "completed": 0,
+            "clicks": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "d126-pure-document-task-uses-section-handoff",
+      "policy": {
+        "quiz": "skip",
+        "ai": false
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "advanceMs": 30000,
+          "tasks": [
+            [
+              "ppt",
+              false,
+              "任务点未完成",
+              "doc1"
+            ]
+          ],
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_PROGRESS",
+            "stop": null,
+            "records": 0,
+            "documentActions": [
+              "open",
+              "scroll:doc1"
+            ],
+            "clicks": [],
+            "waiting": false
+          },
+          "waitTicks": 4
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "ppt",
+              false,
+              "任务点未完成",
+              "doc1"
+            ]
+          ],
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_WAITING",
+            "waiting": true,
+            "stop": null,
+            "records": 0,
+            "clicks": [],
+            "documentActions": []
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "ppt",
+              true,
+              "任务点已完成",
+              "doc1"
+            ]
+          ],
+          "expect": {
+            "by": "all-doc-taskpoints-finished",
+            "completed": 0,
+            "skipped": 1,
+            "stop": "toc_end_reached",
+            "records": 1,
+            "documentActions": [],
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "d126-document-debt-prevents-video-settlement",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "advanceMs": 30000,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false,
+              "任务点未完成",
+              "doc1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_PROGRESS",
+            "stop": null,
+            "records": 0,
+            "documentActions": [
+              "open",
+              "scroll:doc1"
+            ],
+            "clicks": [],
+            "waiting": false
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              true,
+              "",
+              "doc1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "expect": {
+            "outcome": "SECTION_ADVANCED",
+            "by": "page-video-task-finished",
+            "clicks": [
+              "tocItem"
+            ],
+            "records": 1,
+            "documentActions": []
+          }
+        }
+      ],
+      "next": true
+    },
+    {
+      "id": "d092-document-without-id-waits-for-platform",
+      "policy": {
+        "quiz": "skip"
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "waitTicks": 4,
+          "tasks": [
+            [
+              "ppt",
+              false
+            ]
+          ],
+          "readers": [
+            "reader"
+          ],
+          "expect": {
+            "outcome": "NON_MEDIA_PROGRESS",
+            "records": 0,
+            "stop": null,
+            "documentActions": [
+              "read:reader"
+            ]
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "ppt",
+              false
+            ]
+          ],
+          "readers": [
+            "reader"
+          ],
+          "expect": {
+            "outcome": "NON_MEDIA_WAITING",
+            "waiting": true,
+            "records": 0,
+            "stop": null,
+            "documentActions": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "section-limit-counts-quiz-before-navigation",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "stop": "max_sections_reached",
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockOption",
+              "quizBlockSave"
+            ],
+            "outcome": "MAX_SECTIONS",
+            "records": 1
+          }
+        }
+      ],
+      "maxSections": 1,
+      "next": true
+    },
+    {
+      "id": "uncollected-card-blocks-settlement",
+      "policy": {
+        "quiz": "skip"
+      },
+      "multi": true,
+      "next": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "expect": {
+            "outcome": "CARD_SWITCHED",
+            "records": 0,
+            "stop": null,
+            "clicks": [
+              "cardsTab"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "played-video-checks-documents-before-quiz-tab",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "next": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              false,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false,
+              "任务点未完成",
+              "doc1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "startVideo": true,
+          "quizTab": true,
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_PROGRESS",
+            "records": 0,
+            "stop": null,
+            "clicks": [],
+            "documentActions": [
+              "open",
+              "scroll:doc1"
+            ]
+          }
+        },
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              false,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              true,
+              "",
+              "doc1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "quizTab": true,
+          "expect": {
+            "outcome": "CHAPTER_QUIZ_PENDING",
+            "records": 0,
+            "stop": null,
+            "clicks": [
+              "quizTab"
+            ],
+            "documentActions": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "quiz-navigation-retry-keeps-saved-result",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "outcome": "CHAPTER_QUIZ_OPENED",
+            "records": 0,
+            "clicks": []
+          },
+          "seedOtherCard": true
+        },
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "expect": {
+            "outcome": "TOC_CLICK_FAIL",
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "records": 1,
+            "stop": null,
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockOption",
+              "quizBlockSave",
+              "tocItem"
+            ]
+          }
+        },
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "questions": 2,
+          "expect": {
+            "outcome": "SECTION_ADVANCED",
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "records": 1,
+            "stop": null,
+            "clicks": [
+              "tocItem"
+            ]
+          }
+        }
+      ],
+      "next": true,
+      "navFailures": 1,
+      "multi": true
+    },
+    {
+      "id": "inline-quiz-leaves-pending-document-first",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "next": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              false,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false,
+              "任务点未完成",
+              "doc1"
+            ]
+          ],
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "startVideo": true,
+          "quizTab": false,
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_PROGRESS",
+            "records": 0,
+            "stop": null,
+            "clicks": [],
+            "documentActions": [
+              "open",
+              "scroll:doc1"
+            ]
+          },
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stale-quiz-label-cannot-explain-document-debt",
+      "policy": {
+        "quiz": "skip"
+      },
+      "next": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "video": {
+            "progress": 100,
+            "ended": true
+          },
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "ppt",
+              false,
+              "",
+              "doc1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1",
+              "999"
+            ]
+          ],
+          "readers": [
+            "doc1"
+          ],
+          "expect": {
+            "outcome": "DOC_TASK_PROGRESS",
+            "records": 0,
+            "clicks": [],
+            "documentActions": [
+              "open",
+              "scroll:doc1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "d129-shell-video-is-not-a-pending-task",
+      "note": "真机 11.3（2026-12-09 只读扫描）：5 个任务点交错，两个 video 容器无 ans-job-finished 且 duration=null（未加载），目录徽标只报 1 个待办（测验已经答完存草稿）。引擎必须去处理测验，不许去点空壳视频。",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "next": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "quizTab": false,
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "video": {
+            "progress": 0,
+            "duration": null,
+            "readyState": 0,
+            "paused": true,
+            "ended": false
+          },
+          "tasks": [
+            [
+              "document",
+              true,
+              "",
+              "doc0"
+            ],
+            [
+              "video",
+              false,
+              "",
+              "shell1"
+            ],
+            [
+              "document",
+              false,
+              "",
+              "doc2"
+            ],
+            [
+              "video",
+              false,
+              "",
+              "shell3"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q4"
+            ]
+          ],
+          "expect": {
+            "outcome": "SECTION_ADVANCED",
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "records": 1,
+            "stop": null,
+            "clicks": [
+              "quizBlockOption",
+              "quizBlockOption",
+              "quizBlockSave",
+              "tocItem"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "d120-issue2-green-at-88-cannot-cut-quiz-card",
+      "note": "Issue #2 真机序列（复测 xlx924，0.3.14）：视频只播到 88%、平台已把视频任务点标绿，切到「章节测验」卡后并集立刻判「全绿」结算切节，测验从头到尾没被处理（[QUIZTAB] 0 行）。修正后：测验要作答且未处理时，并集不许判全绿，必须先去开测验。",
+      "policy": {
+        "quiz": "save",
+        "ai": true
+      },
+      "multi": true,
+      "steps": [
+        {
+          "unfinish": 1,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 88
+          },
+          "seedOtherCard": true,
+          "startVideo": true,
+          "tocDone": 0,
+          "expect": {
+            "outcome": "PLAYING",
+            "stop": null,
+            "records": 0,
+            "waiting": false,
+            "clicks": []
+          }
+        },
+        {
+          "unfinish": 1,
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "tocDone": 0,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 88
+          },
+          "expect": {
+            "outcome": "CHAPTER_QUIZ_OPENED",
+            "stop": null,
+            "records": 0,
+            "completed": 0
+          }
+        },
+        {
+          "unfinish": 1,
+          "questions": 2,
+          "answers": [
+            0,
+            1
+          ],
+          "tocDone": 0,
+          "tasks": [
+            [
+              "video",
+              true,
+              "",
+              "v1"
+            ],
+            [
+              "quiz",
+              false,
+              "任务点未完成",
+              "q1"
+            ]
+          ],
+          "video": {
+            "progress": 88
+          },
+          "expect": {
+            "by": "quiz-all-answered",
+            "completed": 1,
+            "records": 1,
+            "stop": "toc_end_reached"
+          }
+        }
+      ]
+    }
+  ]
+}

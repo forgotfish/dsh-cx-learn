@@ -539,13 +539,10 @@ const MUTATIONS = [
   {
     id: 'M67', scope: 'd089',
     file: 'engine/src/learn/machine.js',
-    /* ★ D-093 修正：原锚点 `if (docStep) return docStep;` 早已不在了（现代码是多行 if 块），
-       L3 自检报 M67:0 —— 也就是这条变异一直在**空跑**：改了等于没改，测试却还是绿的。
-       锚点必须跟着代码走，否则「64 条变异全捕获」是个假数字。 */
-    old: "          const docStep = await this._ensureDocTasksDone(st);\n          if (docStep) {",
-    new: "          const docStep = null;\n          if (docStep) {",
-    test: 'engine/d089-doc-taskpoint.test.cjs',
-    why: '切节前不问文档任务点 → 视频绿了就切走，PDF 永远没人点（8.1 真机形状）→ D6 应红',
+    old: '      const docStep = await this._ensureDocTasksDone(st, sec);',
+    new: '      const docStep = null;',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '切节前漏检文档任务点，回放应捕获提前切节',
   },
   {
     id: 'M68', scope: 'd089',
@@ -678,7 +675,7 @@ const MUTATIONS = [
   {
     id: 'M87', scope: 'd110',
     file: 'engine/src/learn/machine.js',
-    old: '    if (lastOutcome && typeof lastOutcome === \'object\') {\n      this._countSectionOutcome(lastOutcome);\n    }',
+    old: '    if (lastOutcome && typeof lastOutcome === \'object\' && !this._outcomeRecorded) {\n      this._countSectionOutcome(lastOutcome);\n      this._outcomeRecorded = lastOutcome;\n    }',
     new: '    if (false) {\n      this._countSectionOutcome(lastOutcome);\n    }',
     test: 'engine/d110-advance-chokepoint.test.cjs',
     why: '把收口点关掉（回到"各出口自己记"的形态）→ Y1/Y5 应红',
@@ -750,24 +747,24 @@ const MUTATIONS = [
   },
   {
     id: 'M96', scope: 'd119',
-    file: 'engine/src/learn/machine.js',
-    old: "      if (labeledNonQuiz.length) {",
-    new: "      if (false) {",
+    file: 'engine/src/learn/section-decision.js',
+    old: '  if (labeled.length !== quizLabeled) {',
+    new: '  if (false) {',
     test: 'engine/d119-quiz-only-remainder.test.cjs',
     why: '让「服务端明确标了某份文档没读完」不再阻止 quiz-only 判定 → 真欠账会被测验顶包 → G2 应红',
   },
   {
     id: 'M97', scope: 'd119',
-    file: 'engine/src/learn/machine.js',
-    old: "      if (unfinish !== labeledAll.length) {",
-    new: "      if (false) {",
+    file: 'engine/src/learn/section-decision.js',
+    old: '  if (unfinish !== quizLabeled) {',
+    new: '  if (false) {',
     test: 'engine/d119-quiz-only-remainder.test.cjs',
     why: '去掉「剩余数必须恰好等于带未完成标签的项数」→ 服务端报了未完成但页面无标签时会被误判为 quiz-only 放掉真欠账 → G3a/G3c 应红',
   },
   {
     id: 'M98', scope: 'd119',
     file: 'engine/src/learn/machine.js',
-    old: "      if (this._chapterQuizMode() === 'skip' && this._quizOnlyRemainder(st).only) {\n        this._logThrottled('d119_doc_skip_quiz_only', 20000, () => {",
+    old: "      if (this._quizOnlyRemainder(st).only) {\n        this._logThrottled('d119_doc_skip_quiz_only', 20000, () => {",
     new: "      if (false) {\n        this._logThrottled('d119_doc_skip_quiz_only', 20000, () => {",
     test: 'engine/d119-quiz-only-remainder.test.cjs',
     why: '恢复「只剩测验也去滚文档」的空转 → 真机白烧 5 轮 ≈70s → G6 应红',
@@ -775,7 +772,7 @@ const MUTATIONS = [
   {
     id: 'M99', scope: 'd119',
     file: 'engine/src/learn/machine.js',
-    old: "      const stopReason = (exitGate && exitGate.by === 'chapter-quiz-policy')\n        ? 'toc_end_quiz_skipped'\n        : decision.stopReason;",
+    old: "      const stopReason = exitGate && exitGate.by === 'chapter-quiz-policy'\n        ? 'toc_end_quiz_skipped'\n        : (exitGate && exitGate.by === 'chapter-quiz-unreachable'\n          ? 'toc_end_quiz_unreachable'\n          : decision.stopReason);",
     new: "      const stopReason = decision.stopReason;",
     test: 'engine/d119-quiz-only-remainder.test.cjs',
     why: '把「只剩测验」的收尾重新报成 toc_end_reached（读起来像"这门课跑完了"）→ G7 应红',
@@ -783,13 +780,226 @@ const MUTATIONS = [
   {
     id: 'M100', scope: 'd119',
     file: 'engine/src/learn/machine.js',
-    old: "      if (quizOnly.only && this._chapterQuizMode() !== 'skip') {",
+    old: "      if (quizOnly.only && this._quizAnswering()) {",
     new: "      if (false) {",
     test: 'engine/d119-quiz-only-remainder.test.cjs',
     why: '去掉「非 skip 策略不许放行」这道守卫 → save/submit 模式下会把该作答的测验当"策略跳过"吞掉（Issue #2）→ G9 应红',
   },
-];
+  /* ===== D-120 / Issue #2：章节测验必须真的走得到 ===== */
+  {
+    id: 'M101', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "    if (this._quizAnswering() && this._quizReachable(st)) {\n      const pq = this._pendingQuizTasks(st);",
+    new: "    if (false) {\n      const pq = this._pendingQuizTasks(st);",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '并集重新看不见测验（= Issue #2 第 2 条）→ 视频绿了就判全绿、测验永不处理 → G1 应红',
+  },
+  {
+    id: 'M102', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "    if (this._videoGreenEarly(st)) {\n      this._logThrottled('d120_union_green_early', 15000, () => {",
+    new: "    if (false) {\n      this._logThrottled('d120_union_green_early', 15000, () => {",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '把并集出口重新排到 greenEarly 之前（= Issue #2 第 1 条）→ 视频只播到 88% 就切节 → G5 应红',
+  },
+  {
+    id: 'M103', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "      if (!this._quizAnswering()) return null;\n      if (this._quizTabOpened) return null;",
+    new: "      if (true) return null;\n      if (this._quizTabOpened) return null;",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '整个触发点短路（= Issue #2 第 3 条：只剩测验的节永远走不到答题）→ G2 应红',
+  },
+  {
+    id: 'M104', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "      return !!(process.env.CX_LLM_ASK_URL || process.env.CX_LLM_MODEL);",
+    new: "      return true;",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '「没配 AI 也算要作答」→ 并集拦住、测验又答不了 → 本节永久死锁 → G4 应红',
+  },
+  {
+    id: 'M105', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "      if (pv && pv.ok && Array.isArray(pv.pending) && pv.pending.length) return null;",
+    new: "      if (false) return null;",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '去掉「视频优先」守卫 → 测验会抢走还没播完的视频（D-115 重演）→ G7 应红',
+  },
+  /* ===== D-121：未完成标签的归属 + 测验无入口不许空转 ===== */
+  {
+    id: 'M106', scope: 'd120',
+    file: 'engine/src/learn/judge.js',
+    old: "  if (o.mediaVetoedByLabel === false) return null;",
+    new: "  if (false) return null;",
+    test: 'engine/d085-green-veto.test.cjs',
+    why: '绿标否决重新不认「未完成标签落在谁身上」→ 测验欠账又被算到视频头上（真机 11.3 无限重播）→ G9 应红',
+  },
+  {
+    id: 'M107', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: "    if (this._quizAnswering() && this._quizReachable(st)) {",
+    new: "    if (this._quizAnswering()) {",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '并集重新无视「够不够得着」→ 没入口时死拦 → 空转变死循环 → G11 应红',
+  },
+  {
+    id: 'M108', scope: 'd120',
+    file: 'engine/src/learn/evidence.js',
+    old: "  if (by === 'chapter-quiz-unreachable') {\n    return 'skippedUnsupported';\n  }",
+    new: "  if (false) {\n    return 'skippedUnsupported';\n  }",
+    test: 'engine/d120-chapter-quiz-reachability.test.cjs',
+    why: '把「测验无入口」重新归到 unverified → 整门课收尾判「可疑」，真问题被淹 → G11 应红',
+  },
 
+  /* ==========================================================================
+   * D-122 · 多选题作答 + 只保存不提交（真机 11.3 底部内嵌卷子，18 题含 6 道多选）
+   * ========================================================================*/
+  /* ★ 原 M109（题型退回 judge/single）已撤销：D-123 把题型判据改成读题块 data 属性，
+     该锚点已不存在；同类缺陷改由 M115（d123）覆盖 —— 一条缺陷一个变异，不重复。 */
+  {
+    id: 'M110', scope: 'd122',
+    file: 'engine/src/learn/machine.js',
+    old: "            if (p.item.type === 'multi') {\n              const list = Array.isArray(a.indexList) ? a.indexList.filter(function (x) { return x >= 0; }) : [];\n              if (list.length) batchMulti[p.blockIndex] = list;\n              return;\n            }",
+    new: "            if (p.item.type === 'multi') { return; }",
+    test: 'engine/d122-multi-select-save-only.test.cjs',
+    why: '恢复「多选整块丢弃」的旧行为 → 多选永远留空 → G2.2/G2.3 应红',
+  },
+  {
+    id: 'M111', scope: 'd122',
+    file: 'engine/src/learn/machine.js',
+    old: "        if (pickList.length) {\n          const clicked = [];\n          for (const oi of pickList) {",
+    new: "        if (false) {\n          const clicked = [];\n          for (const oi of pickList) {",
+    test: 'engine/d122-multi-select-save-only.test.cjs',
+    why: '关掉「多选逐个点上」的循环 → 多选题一个都不点 → G2.1/G2.2 应红',
+  },
+  {
+    id: 'M112', scope: 'd122',
+    file: 'engine/src/learn/machine.js',
+    old: "            if (_isMulti) {\n              const _id = 'm' + blk.i;",
+    new: "            if (false) {\n              const _id = 'm' + blk.i;",
+    test: 'engine/d122-multi-select-save-only.test.cjs',
+    why: '让多选退回 askAI 单下标通道 → 只可能点一个选项 → G2.2/G2.3 应红',
+  },
+
+  /* ==========================================================================
+   * D-123 · 多选题选项结构（真机：多选 li 没有 font-cxsecret / num_option / data）
+   * ========================================================================*/
+  {
+    id: 'M113', scope: 'd123',
+    file: 'engine/src/learn/selectors.js',
+    old: "    if (!lis || !lis.length) {\n      try { lis = block.querySelectorAll(S.quizOptionFallbackSel); } catch (e2) { lis = null; }\n    }",
+    new: "    if (false) {\n      try { lis = block.querySelectorAll(S.quizOptionFallbackSel); } catch (e2) { lis = null; }\n    }",
+    test: 'engine/d123-multi-option-structure.test.cjs',
+    why: '去掉多选兜底选择器 → 多选题 opts 为 0 → 整题被丢 → G1.2/G1.3 应红',
+  },
+  /* ★ 原 M114（aria-label 取字母）已撤销：真机核对后确认那是死代码 ——
+     选项字母一律按位置重编（A/B/C/D），aria-label 顺序与位置一致，读了不影响任何行为。
+     给它编个变异只会制造「假捕获」，不如把代码删掉。 */
+  {
+    id: 'M115', scope: 'd123',
+    file: 'engine/src/learn/selectors.js',
+    old: "            if (dv === '1') return 'multi';",
+    new: "            if (dv === '1') return 'single';",
+    test: 'engine/d123-multi-option-structure.test.cjs',
+    why: 'data=1 早退判成 single（正则兜底轮不到）→ 多选被当单选 → G3.1 应红',
+  },
+  {
+    id: 'M116', scope: 'd123',
+    file: 'engine/src/learn/selectors.js',
+    old: "  quizOptionFallbackSel: 'ul.Zy_ulTop > li',",
+    new: "  quizOptionFallbackSel: 'ul.Zy_ulTop > dd',",
+    test: 'engine/d123-multi-option-structure.test.cjs',
+    why: '兜底选择器指向不存在的标签 → 多选仍解析不出选项 → G1.3 应红',
+  },
+
+  /* ==========================================================================
+   * D-126 · 章节主流程离线回放：这些变异只允许被 chapter-flow 抓到
+   * 说明：上面 d109/d110/d119/d120 那批是"源码/契约"门禁；这一批验证
+   *      「真 tick() 回放的顺序与记账」本身有没有牙 —— 若它们仍然变绿，
+   *      说明回放退化成第二个假测试了。
+   * ========================================================================*/
+  {
+    id: 'M117', scope: 'd126',
+    file: 'engine/src/learn/section-decision.js',
+    old: '  const complete = total > 0 && answered === total;',
+    new: '  const complete = answered > 0;',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '答了一部分就判「全答完」（D-125 那个虚报）→ d125-partial-save 应红',
+  },
+  {
+    id: 'M118', scope: 'd126',
+    file: 'engine/src/learn/section-decision.js',
+    old: "    if (quizMounted) return { action: 'handle-quiz', rule: 'inline-quiz-ready' };",
+    new: '    if (false) return { action: \'handle-quiz\', rule: \'inline-quiz-ready\' };',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '卷子明明已挂载却不再去作答（回到 Issue #2 的"够不着"）→ d124-mounts-after-first-observation 应红',
+  },
+  {
+    id: 'M119', scope: 'd126',
+    file: 'engine/src/learn/section-decision.js',
+    old: "    if (waitedMs < graceMs) return { action: 'wait-quiz', rule: 'quiz-mount-grace' };",
+    new: '    if (false) return { action: \'wait-quiz\', rule: \'quiz-mount-grace\' };',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '不给卷子挂载任何宽限，一进来就判不可达 → d124-mounts-after-first-observation 第一拍应红',
+  },
+  {
+    id: 'M120', scope: 'd126',
+    file: 'engine/src/learn/machine.js',
+    old: "    if (lastOutcome && typeof lastOutcome === 'object' && !this._outcomeRecorded) {\n      this._countSectionOutcome(lastOutcome);\n      this._outcomeRecorded = lastOutcome;\n    }",
+    new: "    if (lastOutcome && typeof lastOutcome === 'object') {\n      this._countSectionOutcome(lastOutcome);\n    }",
+    test: 'engine/chapter-flow.test.cjs',
+    why: '去掉「同一节只记一次账」的幂等守卫 → 导航重试会把同一节记两遍 → navigation-retry-records-section-once 应红',
+  },
+  {
+    id: 'M121', scope: 'd126',
+    file: 'engine/src/learn/machine.js',
+    old: "  WAIT_QUIZ_MOUNT:                  { progress: false, waiting: true },",
+    new: "  WAIT_QUIZ_MOUNT:                  { progress: false },",
+    test: 'engine/chapter-flow.test.cjs',
+    why: '把「等卷子挂载」降级成普通的无进展（会先撞无进展停机，宽限期失效）→ d124-quiz-mount-timeout-defers-to-human 应红',
+  },
+  {
+    id: 'M122', scope: 'd127',
+    file: 'engine/src/learn/machine.js',
+    old: '    if (this._outcomeRecorded) return this.advanceSection(st, this._outcomeRecorded);',
+    new: '',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '测验保存后导航失败，下一拍再次进入已处理测验分支',
+  },
+  {
+    id: 'M123', scope: 'd128',
+    file: 'engine/src/learn/section-decision.js',
+    old: '  const { scoped, stale } = scopeTasksToSection(tasks, chapterId);',
+    new: '  const { scoped, stale } = scopeTasksToSection(tasks);',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '使用上一节的测验标签解释本节待办数，跳过仍待处理的文档',
+  },
+  {
+    id: 'M124', scope: 'd129',
+    file: 'engine/src/learn/machine.js',
+    old: '    if (st.quiz && st.quiz.present) {',
+    new: '    if (false && st.quiz && st.quiz.present) {',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '已挂载的章节测验不再被处理 → 掉到视频分支去点 duration=null 的空壳播放器 → d129 应红',
+  },
+  {
+    id: 'M125', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: 'if (this._quizAnswering() && this._quizReachable(st)) {',
+    new: 'if (false) {',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '并集不再看「测验还没作答」→ 视频标绿就判全绿切节（issue #2 根因 2）',
+  },
+  {
+    id: 'M126', scope: 'd120',
+    file: 'engine/src/learn/machine.js',
+    old: 'if (this._videoGreenEarly(st)) {',
+    new: 'if (false) {',
+    test: 'engine/chapter-flow.test.cjs',
+    why: '并集出口不再尊重 greenEarly → 88% 标绿就切节（issue #2 根因 1）',
+  },
+];
 const list = MUTATIONS.filter((m) => scopeArg === 'all' || m.scope === scopeArg);
 
 function runTest(rel) {

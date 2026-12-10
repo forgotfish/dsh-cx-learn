@@ -243,6 +243,59 @@ console.log('\n== G13 取证能力：探针必须把「任务点本体」采出�
   ok(/domNodes\.length \|\| taskNodes\.length/.test(src), '即便节点骨架为空，任务点证据也要落盘（不被上限吃掉）');
 }
 
+/* ==========================================================================
+ * G9（D-121，2026-12-07 真机 11.3）：**未完成数不等于视频未完成**
+ * --------------------------------------------------------------------------
+ * 现场（政治课 265696927 / 11.3 推进新时代党的自我革命）：
+ *   TOC 本节 unfinish=1，服务端清单里那个 1 是**章节测验**（label「任务点未完成」，
+ *   objectid 为空、页面上根本没有入口），两个视频与两份 PDF 一个都没被标未完成。
+ * 旧判据把这份账记到视频头上 → 视频被判「假绿」→ 反复重播一个早已播完的视频。
+ * 主人当场在屏幕上看后台播放，就是这条造成的。
+ * ======================================================================== */
+console.log('\n== G9 D-121：未完成标签落在非媒体任务点上 → 不许冤枉视频 ==');
+{
+  const real = [
+    { kind: 'video', finished: true, label: '', objectid: 'v111', frameUrl: 'https://x/cards?knowledgeid=777' },
+    { kind: 'video', finished: true, label: '', objectid: 'v112', frameUrl: 'https://x/cards?knowledgeid=777' },
+    { kind: 'ppt', finished: true, label: '', objectid: 'p111', frameUrl: 'https://x/cards?knowledgeid=777' },
+    { kind: 'ppt', finished: false, label: '', objectid: 'p112', frameUrl: 'https://x/cards?knowledgeid=777' },
+    /* ★ 这就是真机里那一条：服务端唯一认的欠账，且指向测验 */
+    { kind: 'quiz', finished: false, label: '任务点未完成', objectid: '', frameUrl: 'https://x/cards?knowledgeid=777' },
+  ];
+  const video = { found: true, progress: 1.2, ended: false };
+  const base = {
+    targetKinds: ['video', 'audio'], tasks: real,
+    currentChapterId: '777', tocItem: { chapterId: '777', unfinish: 1 },
+    video, progressDoneRatio: 98.5, greenVetoMinProgress: 30,
+  };
+
+  const r = J.isVideoTaskDone(base);
+  eq(r.done, true, '★★ 视频真做完、未完成的是测验 → 判完成（旧实现这里 false → 无限重播）');
+  eq(r.by, 'page-video-task-finished', '  by 是页内绿标，没有被目录否决');
+  ok(r.by !== 'page-done-vetoed-by-toc', '  不再走否决分支');
+
+  /* 归属判据本身：三种情形分别钉住 */
+  const kinds = ['video', 'audio'];
+  const mediaOf = (ts) => ts.filter((t) => kinds.indexOf(String(t.kind)) >= 0);
+  eq(J.mediaUnfinishedByServer(real, mediaOf(real)), false,
+    '★ 标签只在测验上 → 不许否决媒体（false）');
+  /* 归属是按**对象身份**比较的（同一份 scoped 数组里的同一批对象），
+     所以再造数组时必须先映射、再从映射结果里取 media —— 拿原数组去比永远 false。 */
+  const vidLabeled = real.map((t) => (t.kind === 'video' ? Object.assign({}, t, { label: '任务点未完成' }) : t));
+  eq(J.mediaUnfinishedByServer(vidLabeled, mediaOf(vidLabeled)), true,
+    '★ 标签在视频上 → 可以否决（D-085 原意保留）');
+  const noLabel = real.map((t) => Object.assign({}, t, { label: '' }));
+  eq(J.mediaUnfinishedByServer(noLabel, mediaOf(noLabel)), true,
+    '★ 一个标签都没有（老页面/探针读不到）→ 保持旧行为否决，宁可多播一次');
+
+  /* 反过来确认：同一现场若标签确实落在视频上，仍然必须否决 */
+  const badVideo = real.map((t) => (t.kind === 'video' && t.objectid === 'v111'
+    ? Object.assign({}, t, { finished: false, label: '任务点未完成' }) : t));
+  const r2 = J.isVideoTaskDone(Object.assign({}, base, { tasks: badVideo }));
+  eq(r2.done, false, '★ 视频被服务端标未完成 → 仍然不许判完成（D-085 没被弱化）');
+  eq(r2.by, 'nothing', '  by=nothing（有媒体任务点没 green）');
+}
+
 console.log(fails.length ? '\n== 失败 ' + fails.length + ' 项 ==' : '\n== 全部通过 ==');
 if (fails.length) { for (const f of fails) console.log('  - ' + f); process.exit(1) }
 process.exit(0);

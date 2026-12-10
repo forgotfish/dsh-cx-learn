@@ -814,15 +814,26 @@ async function handleAsk(body) {
     return { status: 200, body: { ok: false, code: 'AI_ANSWER_DISABLED', error: 'AI 答题未启用' } }
   }
   try {
+    /* ★ D-130：这里**不再**自己要求 provider/model 非空。
+       `doStream` 内部会调 `resolveRoute`（L572）：配置留空或填占位 'host' 时
+       自动取宿主第一个可用 provider 及其第一个模型 —— 与 `/ai-selftest`
+       （`askViaSession`）和 `/llm-ask`（channel=session）完全同源。
+       旧代码在此硬性 `if (!provider || !model) throw`，导致默认配置
+       `{provider:'host', model:''}` 下 `/ask` 恒返回 LLM_UNAVAILABLE
+       "provider/model 未配置"，而同一个配置在 `/ai-selftest` 上是通的：
+       任何拿 `/ask` 测连接的地方都会误报「AI 不可用」。
+       解析失败由 doStream 抛 LLM_UNAVAILABLE，错误码与文案都由它给。 */
     const provider = String(ai.provider || '').trim()
     const model = String(ai.model || '').trim()
-    if (!provider || !model) { const e = new Error('provider/model 未配置'); e.code = 'LLM_UNAVAILABLE'; throw e }
     const r = await callLlm({ provider, model, prompt: buildAskPrompt(body), image, timeoutMs: numOr(ai.timeoutMs, 20000) })
     const parsed = parseAnswerLetter(r.text, body?.options)
+    /* D-130：把**实际解析出来的**路由回给调用方。配置留空时 model 原先是空串，
+       调用方看不出到底用哪个模型答的（日志里 `model:""` 很难排查）。 */
+    const usedModel = String(r.model || model || '')
     if (parsed.index < 0) {
-      return { status: 200, body: { ok: false, code: 'AI_AMBIGUOUS', error: '无法从模型输出解析出唯一选项字母', model, raw: r.text } }
+      return { status: 200, body: { ok: false, code: 'AI_AMBIGUOUS', error: '无法从模型输出解析出唯一选项字母', model: usedModel, provider: String(r.provider || provider || ''), raw: r.text } }
     }
-    return { status: 200, body: { ok: true, answer: parsed.letter, model, raw: r.text } }
+    return { status: 200, body: { ok: true, answer: parsed.letter, model: usedModel, provider: String(r.provider || provider || ''), raw: r.text } }
   } catch (e) {
     return { status: 503, body: { ok: false, code: llmErrCode(e), error: String((e && e.message) || e).slice(0, 300) } }
   }

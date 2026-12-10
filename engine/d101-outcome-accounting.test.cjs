@@ -96,7 +96,7 @@ console.log('\n== B1 语义：策略性跳过不能算「未验证」，也不�
 {
   const { classifyOutcome, tierOf, TIER } = require(path.join(ROOT, 'engine', 'src', 'learn', 'evidence.js'));
   /* 这些是「已知边界」—— 主人明确要求的策略，不是系统不知道 */
-  const POLICY_SKIPS = ['chapter-quiz-skipped', 'quiz-dry-run', 'quiz-saved-draft', 'no-target-task', 'taskpoint-unsupported'];
+  const POLICY_SKIPS = ['chapter-quiz-skipped', 'quiz-dry-run', 'quiz-partial-saved', 'no-target-task', 'taskpoint-unsupported'];
   for (const by of POLICY_SKIPS) {
     const cls = classifyOutcome({ by, played: false, progress: 0 });
     eq(cls, 'skippedUnsupported', '★ ' + by + ' → skippedUnsupported（已知边界，不算可疑）');
@@ -185,15 +185,35 @@ console.log('\n== B2 行为：测验跳过/dryRun/草稿 三种出口都真的�
       eq(m.outcomes && m.outcomes[0].by, 'quiz-dry-run', '来源是 quiz-dry-run');
       eq(m.counters.quizzesDryRun, 1, '干跑计数 +1');
     }
-    /* 3) 保存草稿 → quiz-saved-draft */
+    /* 3) 保存草稿 → 按主人口径分两种（D-125：每题都答完才算绿） */
     setEnv({ CX_LLM_ASK_URL: 'http://x' });
     {
+      /* 3a) 每题都答完 → quiz-all-answered，且记 completed */
       const m = mk({ dryRun: false });
       m.gatherState = async () => ({ quiz: { present: false }, frames: [] });
       m._currentTitle = '节C';
       await m.handleQuiz(workState());
       eq((m.outcomes || []).length, 1, '★ 存草稿 → 落了 1 条账');
-      eq(m.outcomes && m.outcomes[0].by, 'quiz-saved-draft', '来源是 quiz-saved-draft');
+      eq(m.outcomes && m.outcomes[0].by, 'quiz-all-answered', '★ 每题都答完 → 来源是 quiz-all-answered');
+      eq(m.outcomes && m.outcomes[0].tier, 2, '★ quiz-all-answered 是平台级完成证据（tier=2）');
+      eq(m.counters.sectionsCompleted, 1, '★ 每题都答完 → sectionsCompleted+1（不靠视频秒数）');
+      eq(m.counters.sectionsSkipped, 0, '★ 且不算 skipped');
+      eq(m.summary().platformConfirmed, 1, '★ 收尾里算「平台确认」，不是「策略跳过」');
+      eq(m.summary().suspect, false, '★ 不再打「本轮结果可疑」');
+    }
+    {
+      /* 3b) 只答了一部分 → quiz-partial-saved，不算完成（不许虚报） */
+      const m = mk({ dryRun: false });
+      m.gatherState = async () => ({ quiz: { present: false }, frames: [] });
+      m._currentTitle = '节C2';
+      const st = workState();
+      /* 把第 2 题之后都变成答不出来：AI 一律返回无效 */
+      let n = 0;
+      m.askAI = async () => (n++ === 0 ? 0 : -1);
+      await m.handleQuiz(st);
+      const by = m.outcomes && m.outcomes[0] && m.outcomes[0].by;
+      eq(by, 'quiz-partial-saved', '★ 只答一部分 → 来源是 quiz-partial-saved（实际 ' + by + '）');
+      eq(m.counters.sectionsCompleted, 0, '★ 部分作答不加 completed');
     }
     /* 4) 章节测验按策略跳过 → chapter-quiz-skipped（quizMode=skip 的作业页出口） */
     setEnv({ CX_LLM_ASK_URL: 'http://x' });

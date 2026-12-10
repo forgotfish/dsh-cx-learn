@@ -55,10 +55,54 @@ function die(msg, code = 1) {
   process.exit(code);
 }
 
+/* ★ 2026-12-10（真机排障）：代理必须**显式**传给子进程。
+ *
+ * 现象：release.cjs --yes 恒失败在「== 2. 克隆公开仓」：
+ *   fatal: unable to access '...': Recv failure: Connection was reset
+ * 而同一时刻 `git ls-remote origin`、下载 tarball 都正常。
+ *
+ * 根因（GIT_TRACE_CURL 实证）：
+ *   失败：== Info: Trying 20.6.7.17:443...  → 21s 后 closing connection #0
+ *   成功：== Info: Trying 127.0.0.1:7897... → CONNECT phase completed
+ * 即 clone 时 git **没有走代理**，去直连 GitHub 真实 IP，那条路被阻断。
+ *
+ * 为什么读不到本地配置：`http.proxy` 配在**开发仓库**的 `.git/config` 里，
+ * 而这里 clone/fetch/push 的 cwd 是**临时目录**（不在该仓库内），
+ * 子进程于是退回全局/系统配置 —— 那里没有代理。
+ *
+ * 修法：从开发仓库读出 http(s).proxy，塞进子进程环境变量
+ * GIT_CONFIG_COUNT/KEY_n/VALUE_n（git 官方支持的一次性配置注入），
+ * 不改任何持久配置、不碰 Clash。代理为空时相当于原行为。 */
+function repoProxy() {
+  const q = (key) => {
+    const r = spawnSync('git', ['config', '--get', key], { cwd: ROOT, encoding: 'utf8' });
+    return String(r.stdout || '').trim();
+  };
+  const http = q('http.proxy');
+  const https = q('https.proxy') || http;
+  return { http, https };
+}
+
+function gitEnv() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const { http, https } = repoProxy();
+  const pairs = [];
+  if (http) pairs.push(['http.proxy', http]);
+  if (https) pairs.push(['https.proxy', https]);
+  if (pairs.length) {
+    env.GIT_CONFIG_COUNT = String(pairs.length);
+    pairs.forEach(([k, v], i) => {
+      env['GIT_CONFIG_KEY_' + i] = k;
+      env['GIT_CONFIG_VALUE_' + i] = v;
+    });
+  }
+  return env;
+}
+
 function run(cmd, cmdArgs, cwd, opts = {}) {
   const r = spawnSync(cmd, cmdArgs, {
     cwd, stdio: opts.quiet ? 'pipe' : 'inherit',
-    encoding: 'utf8', shell: false, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    encoding: 'utf8', shell: false, env: gitEnv(),
   });
   return r;
 }

@@ -19,7 +19,6 @@
  * ==========================================================================*/
 'use strict';
 
-const fs = require('node:fs');
 const path = require('node:path');
 const { LearnMachine } = require(path.join(__dirname, 'src', 'learn', 'machine.js'));
 const { CONFIG, mergeConfig } = require(path.join(__dirname, 'src', 'core', 'config.js'));
@@ -109,21 +108,7 @@ function makeMachine(adapterOverride) {
     eq(r.exhausted, false, '不许判用尽');
   }
 
-  console.log('\n== W6 调用点接线：NON_MEDIA_WAITING 必须存在且挡在停机之前 ==');
-  {
-    const src = fs.readFileSync(path.join(__dirname, 'src', 'learn', 'machine.js'), 'utf8');
-    /* ★ D-111：返回形态从「手写 { outcome: 'X' }」改成「this._ret('X')」。
-     断言语义不变：这个 outcome 必须存在（两种形态都算数）。 */
-  ok(/outcome:\s*'NON_MEDIA_WAITING'/.test(src) || /_ret\(\s*'NON_MEDIA_WAITING'/.test(src),
-    '★ 有 NON_MEDIA_WAITING 这个 outcome');
-    ok(/if \(nonMedia\.waiting\)/.test(src), '★ 调用点检查 waiting');
-    ok(/if \(nonMedia\.acted\)/.test(src), '调用点检查 acted');
-    const iWaiting = src.indexOf("if (nonMedia.waiting)");
-    const iNote = src.indexOf('if (this._noteSectionWait()) {');
-    ok(iWaiting > 0 && iNote > 0, '两处代码都存在');
-    ok(iWaiting < iNote, '★ 等待分支在「判停机」之前（顺序反了等于没修）');
-    ok(!/const acted = await this\._tryFinishNonMediaTasks/.test(src), '不再按裸 boolean 消费返回值');
-  }
+  // 调用顺序由 chapter-flow 中的 d092-document-without-id-waits-for-platform 验证。
 
   console.log('\n' + (fails.length ? '== 失败 ' + fails.length + ' 项 ==' : '== 全部通过（' + pass.length + ' 项）=='));
   if (fails.length) { for (const f of fails) console.log('  - ' + f); process.exit(1); }

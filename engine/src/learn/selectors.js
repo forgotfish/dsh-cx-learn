@@ -18,7 +18,7 @@
  * 解析元素（避免矩形过期）。iframe 递归遍历由 CDP frame 树 + 逐帧求值完成。
  * ==========================================================================*/
 const SELECTORS = {
-  version: 21,
+  version: 24,
   /* 目录节点候选（第二层结构特征）
      ★★★ 2026-10-30 实测：**同一个课程存在两套目录页**，两套都要能读：
        A) mooc2-ans/mycourse/studentcourse  → 新版 **.chapter_item**（85 个）
@@ -151,6 +151,10 @@ const SELECTORS = {
   quizSaveText: ['保存', '暂存', 'Save'],
   /* 题块里的选项 li（一个 li = 一个选项；不能用 'label, li' 混抓，会重复一倍） */
   quizOptionClass: 'li.font-cxsecret.before-after',
+  /* ★ D-123（2026-12-08 真机）：多选题的 li 是 `before-after-checkbox`，
+     既没有 font-cxsecret 也没有 data —— 主选择器会命中 0 个，整题被丢掉。
+     兜底按结构取「题块内 ul.Zy_ulTop 的直接子 li」（单选/多选/判断都成立）。 */
+  quizOptionFallbackSel: 'ul.Zy_ulTop > li',
   /* 经典弹题：可见单选框（页面侧第三层兜底） */
   quizRadioSel: 'input[type="radio"], input[type="checkbox"]',
   /* 题干标题（作业页） */
@@ -502,24 +506,46 @@ const PAGE_PROBE_SRC = `(function () {
      绝不能把 'label, li' 混着抓——li 里嵌着 label.fl.before，4 个选项会变成 8 个。 */
   function optionsInBlock(block) {
     var out = [];
+    /* ★★ D-123（2026-12-08 真机实测）：单选题和多选题的选项**结构不同**。
+       实测 11.3 底部卷子（18 题 = 单选6 + 多选6 + 判断6）：
+
+         单选/判断  <div class="TiMu newTiMu" data="0">
+                     <li class="font-cxsecret before-after" onclick="addChoice(this)"
+                         role="radio" aria-label="A …">
+                       <span class="num_option" data="A">      ← 字母在 data
+         多选      <div class="TiMu newTiMu" data="1">
+                     <li class="before-after-checkbox" onclick="addMultipleChoice(this,1)"
+                         role="checkbox" aria-label="A …">
+                       （没有 num_option，没有 font-cxsecret，没有 data）
+
+       旧代码只查 li.font-cxsecret.before-after ⇒ 多选题 opts.length===0
+       ⇒ quizScan 里 !opts.length 就 continue，把整题丢掉 ⇒
+       12/18 题进不了 blocks，6 道多选从未被作答。
+       改法：主选择器命中不到时，退到「题块内 ul.Zy_ulTop 的直接子 li」。 */
     var lis = null;
     try { lis = block.querySelectorAll(S.quizOptionClass); } catch (e) { lis = null; }
+    if (!lis || !lis.length) {
+      try { lis = block.querySelectorAll(S.quizOptionFallbackSel); } catch (e2) { lis = null; }
+    }
     if (lis && lis.length) {
       for (var i = 0; i < lis.length; i++) {
         var li = lis[i];
         if (!visible(li)) continue;
-        var letter = '';
+        var rawLetter = '';
         try {
           var numEl = li.querySelector(S.quizOptionLetterSel);
-          if (numEl) letter = numEl.getAttribute('data') || '';
-        } catch (e2) { /* ignore */ }
+          if (numEl) rawLetter = numEl.getAttribute('data') || '';
+        } catch (e3) { /* ignore */ }
         /* 判断题的 data 属性是 "true"/"false"，不是 A/B —— 字母一律按位置重编，
-           否则「只输出 A/B/C/D」的指令与选项字母对不上，模型会乱答。 */
-        letter = String.fromCharCode(65 + out.length);
+           否则「只输出 A/B/C/D」的指令与选项字母对不上，模型会乱答。
+           ★ D-123：多选题没有 num_option，rawLetter 为空，同样按位置编号。
+           真机实测（2026-12-08）多选题的 aria-label 顺序就是 A/B/C/D，
+           与位置一致，所以不额外读 aria-label（读了也没用，是死代码）。 */
+        var letter = String.fromCharCode(65 + out.length);
         var txt = norm(li.innerText || '');
-        out.push({ i: out.length, letter: letter, rawLetter: letter, label: txt.slice(0, 100), el: li });
+        out.push({ i: out.length, letter: letter, rawLetter: rawLetter || letter, label: txt.slice(0, 100), el: li });
       }
-      return out;
+      if (out.length) return out;
     }
     /* 退化路径：可见单选框（经典弹题） */
     var radios = block.querySelectorAll(S.quizRadioSel);
@@ -613,8 +639,17 @@ const PAGE_PROBE_SRC = `(function () {
           i: blocks.length,
           qid: blk.id || ('q' + bi),
           question: qtext.slice(0, 300),
-          /* 判断题题干里带 【True or False】，单选题带 【Single Choice】 */
-          kind: /true\\s*or\\s*false|判断/i.test(qtext) ? 'judge' : 'single',
+          /* ★ D-122/D-123：题型判定，**优先读题块自身的 data 属性**。
+             真机实测（2026-12-08，11.3 底部卷子）：TiMu 元素 data="0" 是单选/判断，
+             data="1" 是多选 —— 这是站点自己写的类型位，比解析题干可靠。
+             题干里的【多选题】标记作兜底（data 缺失或换版时用），再退判断/单选。 */
+          kind: (function () {
+            var dv = String((blk.getAttribute && blk.getAttribute('data')) || '');
+            if (dv === '1') return 'multi';
+            if (dv === '0') return (/【\\s*判\\s*断\\s*题\\s*】|true\\s*or\\s*false/i.test(qtext) ? 'judge' : 'single');
+            return /【\\s*多\\s*选\\s*题\\s*】|多项选择|多选题|（多选）|\\(多选\\)/i.test(qtext) ? 'multi'
+              : (/true\\s*or\\s*false|【\\s*判\\s*断|判断/i.test(qtext) ? 'judge' : 'single');
+          })(),
           options: opts.map(function (o) { return { i: o.i, letter: o.letter, label: o.label }; })        });
       }
       if (blocks.length) {
@@ -624,7 +659,8 @@ const PAGE_PROBE_SRC = `(function () {
         var q = {
           kind: 'chapter_work', present: true, parseable: true, blocks: blocks,
           options: blocks[0].options, question: blocks[0].question,
-          layer: 2, note: 'chaoxing-work-page', submitText: '', blockCount: blocks.length
+          layer: 2, note: 'chaoxing-work-page', submitText: '', blockCount: blocks.length,
+          totalBlocks: qblocks.length
         };
         var sub = findSubmit();
         if (sub) { lastQuiz.submitEl = sub.el; q.submitText = sub.text; }

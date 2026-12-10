@@ -39,6 +39,7 @@ const SRC = fs.readFileSync(MACHINE_PATH, 'utf8');
 
 /* 运行级字段白名单：这些**故意**不跟换节清零，每一条都要有理由。 */
 const RUN_SCOPED = {
+  _quizFilledFor: '章级测验交互去重键；不作为答题完整性的证据',
   /* 运行身份与计数 */
   _startedAt: '本次运行开始时间',
   _lastState: '最近一次 gatherState 结果（每拍覆盖）',
@@ -74,7 +75,6 @@ const RUN_SCOPED = {
   _videoQuizObserveTicks: '随堂题观察拍数',
   /* 其它 */
   _greenVetoKey: '下一页绿标否决的节键（跨节比较用）',
-  _quizFilledFor: '已填过测验的章标题（跨节比较用，章级）',
   _followCount: '目录自愈跟随次数（整轮上限）',
   _unconfirmedStreak: '连续「播完未确认」次数（跨节累计，到阈值才停）',
   _unconfirmedTitle: '上述连击对应的节标题',

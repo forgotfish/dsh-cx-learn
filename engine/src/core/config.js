@@ -161,6 +161,11 @@ const CONFIG = {
        → 每拍都落进「没有目标视频」分支，1240 条 / 6 分 50 秒，只能等 12 小时兜底。
        超过此值即 stop('section_stuck')，宁可停也不空转。 */
     sectionStuckTimeoutMs: 180000,
+    /* ★ D-126：本节只剩章节测验、但卷子还没挂载时的等待宽限（毫秒）。
+       真机 11.3：卡片切过去后 work iframe 要几秒才渲染出题块，太早判定会
+       在「页面刚切过去」的一瞬就报「够不着测验」并把整门课停下；不设上限则会空转。
+       等满宽限仍没有入口 = 明确的「知道但做不到」，记 chapter-quiz-unreachable 交人工。 */
+    quizReachableGraceMs: 45000,
     /* ★ D-077：判定「本节这一轮真的播过」的阈值（决定 completed 还是 skipped）。
        复测教训：只看「点过播放」会把「点一下推动加载、真播 0.2 秒」也算成播过，
        于是白占 maxSections 配额（一轮 3 节预算只兑现 1 节）。
@@ -237,10 +242,18 @@ const CONFIG = {
        现已在 machine 里真正落实；非记分的随堂弹层不在其内（不点会挡住播放）。 */
   ai: {
     enabled: false,        // 总开关，默认关
-    dryRun: true,          // 默认「只判定不点选」，先看准确率
+    /* ★ D-124（2026-12-09 真机前夜）：dryRun/vision 必须能被**环境变量**覆盖。
+       插件 index.js 的 buildSpawnEnv 明确注入了 CX_AI_DRYRUN / CX_AI_VISION
+       （"一字不差按框架 §4.2"），但引擎侧从来没读过这两个变量 ——
+       cfg.ai.dryRun 恒为默认 true，而 machine.js 里 `dryRun && isWorkPage`
+       会把作业页的所有点选全部拦掉：「选择器改对了，题还是一道都不点」。
+       口径：
+         CX_AI_DRYRUN=0 → dryRun=false（真作答）；='1' 或缺省 → 保持 true（干跑）
+         CX_AI_VISION=0 → 不发截图；='1' 或缺省 → 保持 true */
+    dryRun: process.env.CX_AI_DRYRUN === '0' ? false : true,
     provider: 'host',      // 'host' | 'openai'
     model: '',             // 空 = 用宿主默认模型
-    vision: true,          // 允许发截图（超星题干是加密字体，文本无意义）
+    vision: process.env.CX_AI_VISION === '0' ? false : true,
     timeoutMs: 20000,
     maxRetries: 2,
     minLetters: 1,         // 解析约束：只接受单个字母
@@ -313,6 +326,9 @@ function validateConfig(cfg) {
   /* ★ D-099：等待上限必须可校验 —— 配成 0 或负数会让「有意等待」立刻判超时，
      配得过大（>20 万拍）则等于没有上限，防呆名存实亡。 */
   if (!(Number(cfg.safety.maxWaitTicks) >= 10 && Number(cfg.safety.maxWaitTicks) <= 200000)) errs.push('safety.maxWaitTicks 应在 10-200000 之间（太小会误杀正常等待，太大等于没有上限）');
+  /* ★ D-126：测验挂载宽限同样必须可校验 —— 0/负数等于「一进来就判够不着」，
+     真机会在 iframe 还没渲染完时就把整门课停掉；配得过大则空转几十秒白等。 */
+  if (!(Number(cfg.safety.quizReachableGraceMs) >= 1000 && Number(cfg.safety.quizReachableGraceMs) <= 600000)) errs.push('safety.quizReachableGraceMs 应在 1000-600000 毫秒之间（太小会在卷子还没挂载时误判不可达，太大等于空转）');
   if (errs.length) throw new FatalStop('CONFIG_INVALID', errs.join('; '));
 }
 

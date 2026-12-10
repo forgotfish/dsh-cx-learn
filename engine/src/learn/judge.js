@@ -119,10 +119,42 @@ function isTargetKind(task, kinds) {
  * @param {object} o isVideoTaskDone 的入参（含 tocItem / video / greenVetoMinProgress）
  * @returns {null|{unfinish:number, progress:number, need:number}}
  */
+/**
+ * ★ D-121：服务端的「未完成」标签落在谁身上 —— 决定绿标是否可以被否决。
+ *
+ * @param {Array}  scoped 本节任务点
+ * @param {Array}  media  其中的媒体型（targetKinds）任务点
+ * @returns {boolean} true = 可以否决媒体绿标
+ *                    false = 标签明确指向非媒体任务点 → 媒体是被冤枉的
+ */
+function mediaUnfinishedByServer(scoped, media) {
+  const UNFIN = /未完成/;
+  const labeled = (scoped || []).filter((t) => t && UNFIN.test(String(t.label || '')));
+  if (!labeled.length) return true;                 /* 没有任何标签 → 无归属能力 → 保持旧行为 */
+  return (media || []).some((t) => labeled.indexOf(t) >= 0);
+}
+
 function pageGreenVetoed(o) {
   const item = o && o.tocItem ? o.tocItem : null;
   const unfinish = item && typeof item.unfinish === 'number' ? item.unfinish : -1;
   if (!(unfinish > 0)) return null;                       /* 目录没说是未完成 → 不否决 */
+
+  /* ★★★ D-121（2026-12-07 真机 11.3）：**未完成数不等于视频未完成**。
+     现场（政治课 265696927，11.3 推进新时代党的自我革命）：
+       TOC 本节 jobUnfinishCount=1，但服务端清单里那个 1 是**章节测验**
+       （label「任务点未完成」，objectid 为空，页面上根本没有入口），
+       两个视频与两份 PDF 服务端一个都没标未完成。
+     旧判据只问「本节 unfinish > 0」就把这份账记到视频头上 →
+     视频被判「假绿」→ 反复重播一个早已播完的视频（主人当场看到后台播放）。
+
+     所以否决之前必须问一句：**服务端到底把「未完成」标在谁身上？**
+       · 标在某个媒体任务点上（label 含「未完成」）→ 视频确实没做完 → 否决（D-085 原意）
+       · 一个标签都没有（老页面/探针读不到）→ 无归属能力 → 保持旧行为否决（宁可多播一次）
+       · 标签都在**非媒体**任务点上（测验/讨论…）→ 视频是被冤枉的 → 不否决
+
+     为什么不能直接「有 label 就信 label」：标签是页面文案，逐节渲染；
+     读不到时若改判「不否决」，D-085 那个「22 节全跳过、0 错误」的事故就会复现。 */
+  if (o.mediaVetoedByLabel === false) return null;
 
   const v = o.video || null;
   if (!v || v.found !== true) return null;                /* 读不到播放器 → 无能力反证 */
@@ -160,7 +192,9 @@ function isVideoTaskDone(input) {
   const kinds = normalizeKinds(o.targetKinds);
   const media = scoped.filter((t) => t && isTargetKind(t, kinds));
   if (media.length && media.every((t) => t.finished === true)) {
-    const veto = pageGreenVetoed(o);
+    const veto = pageGreenVetoed(Object.assign({}, o, {
+      mediaVetoedByLabel: mediaUnfinishedByServer(scoped, media),
+    }));
     if (veto) {
       return {
         done: false,
@@ -417,6 +451,8 @@ module.exports = {
   knowledgeIdOf,
   scopeTasksToSection,
   isVideoTaskDone,
+  /* ★ D-121：服务端「未完成」标签的归属判据（单独导出，便于表驱动测试）。 */
+  mediaUnfinishedByServer,
   /* ★ D-088：「整节是否算过」独立成一个判据，不塞进 isVideoTaskDone。 */
   sectionTaskDone,
   pendingSectionVideos,

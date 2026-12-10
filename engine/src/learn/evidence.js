@@ -70,6 +70,15 @@ function tierOf(source) {
        「⚠ 未验证 N 节」+ suspect=true + result.ok=false —— 健康路径被判成失败。 */
     case 'all-doc-taskpoints-finished':
       return TIER.PLATFORM_INDEX;
+    /* ★★★ D-125（2026-12-09 主人定义）：**「每道题都答完」本身就是完成证据**，
+       主人原话：「绿的条件是每个题都答完了，不是以提交成功小节任务完成为成功」。
+       所以「测验全部答完并存草稿」不是「策略性跳过」，而是**正当完成**，
+       按 PLATFORM_INDEX 算（与目录 unfinish 同档：它是我们对服务端要求的最低满足，
+       不是前端装饰文案）。旧口径把它归到 skippedUnsupported，
+       一门只剩测验的课收尾永远是「0 完成 + 1 不支持 + ⚠结果可疑」——
+       而实际上 18 道题一道不少全答了。 */
+    case 'quiz-all-answered':
+      return TIER.PLATFORM_INDEX;
     /* 装饰文案 / 未知来源 */
     default:
       return TIER.DECORATION;
@@ -160,7 +169,19 @@ function classifyOutcome(o) {
   if (by === 'taskpoint-unsupported' || by === 'unsupported-task-kind' || by === 'no-target-task' || by === 'document-only') {
     return 'skippedUnsupported';
   }
-  if (by === 'chapter-quiz-skipped' || by === 'quiz-dry-run' || by === 'quiz-saved-draft') {
+  if (by === 'chapter-quiz-skipped' || by === 'quiz-dry-run' || by === 'quiz-partial-saved') {
+    return 'skippedUnsupported';
+  }
+  /* ★ D-125：`quiz-saved-draft` 是旧来源名（D-125 起拆成 quiz-all-answered / quiz-partial-saved）。
+     保留映射只为读旧报告不崩；新代码不再产生它。 */
+  if (by === 'quiz-saved-draft') return 'skippedUnsupported';
+  /* ★ D-121（2026-12-07 真机 11.3）：**想答但页面上根本没有入口**。
+     和上面四个同属「已知边界」，不是「不知道发生了什么」：
+     服务端清单里有未完成的 quiz，但本节既没有「章节测验」标签、也没有别的卡片可切，
+     DOM 里连「测验」二字都不存在（真机快照为证）。
+     记成 unverified 会让整门课收尾判「可疑」，而这一类是**确定**的：
+     我们没答、也没假装答过，题留给人工 —— 要区分的是「不知道」与「知道但做不到」。 */
+  if (by === 'chapter-quiz-unreachable') {
     return 'skippedUnsupported';
   }
 

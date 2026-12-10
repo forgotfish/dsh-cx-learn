@@ -198,7 +198,26 @@ function popupState() {
       const cfgComment = CFG_SRC.slice(CFG_SRC.indexOf('AI 答题策略'), CFG_SRC.indexOf('AI 答题策略') + 700);
       ok(!/点选仍走原盲试/.test(cfgComment), '★ 旧注释「点选仍走原盲试」已改（不再描述错误行为）');
       ok(/记分页一个选项都不点/.test(cfgComment), '新注释写明真实语义');
-      ok(/dryRun:\s*true/.test(CFG_SRC), '★ 默认 dryRun=true（安全默认：先只判定）');
+      /* ★ D-124：原来这条断言用正则匹配源码里「dryRun: true」这几个字 ——
+         那测的是代码长什么样，不是行为。dryRun 现在可以由 CX_AI_DRYRUN 覆盖
+         （插件一直在注入该变量，引擎之前却从不读），所以改成**行为断言**：
+         不设环境变量时，默认必须是 true（安全默认：先只判定）。 */
+      {
+        const saved = process.env.CX_AI_DRYRUN
+        delete process.env.CX_AI_DRYRUN
+        const cfgPath = require.resolve(path.join(ROOT, 'engine', 'src', 'core', 'config.js'))
+        delete require.cache[cfgPath]
+        const fresh = require(cfgPath)
+        ok(fresh.CONFIG.ai.dryRun === true, '★ 默认 dryRun=true（安全默认：先只判定）')
+        process.env.CX_AI_DRYRUN = '0'
+        delete require.cache[cfgPath]
+        const forced = require(cfgPath)
+        ok(forced.CONFIG.ai.dryRun === false, '★ CX_AI_DRYRUN=0 能放开干跑（插件注入的变量引擎必须读）')
+        delete require.cache[cfgPath]
+        if (saved === undefined) delete process.env.CX_AI_DRYRUN
+        else process.env.CX_AI_DRYRUN = saved
+        require(cfgPath)
+      }
     }
   } finally {
     for (const k of ENV_KEYS) {

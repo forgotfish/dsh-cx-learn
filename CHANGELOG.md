@@ -1,5 +1,246 @@
 # Changelog
 
+## [0.4.1] — 2026-12-09（AI 答题链路：真机校准 + issue #2 收口）
+
+主线是 issue #2「章节测验（AI 答题）结构性不可达」的收口与真机校准。三条根因
+（并集出口绕过 `greenEarly`、并集不看测验、测验处理只留 `playedEnough` 一个入口）
+在 D-120 已修，这一版补齐的是**守卫、观测与证据**：真机上把 11.3 的形状采回来，
+固化成回放场景；并修掉 `chapterQuiz` 打开后会立刻撞上的两道 AGI 通道问题。
+
+### D-126 / D-129 / D-130：离线回放 + 真机校准 + AI 通道判定统一
+
+**D-126：章节主流程离线回放（`engine/chapter-flow.test.cjs`）**
+
+跑 `tick()`、真 handler、`advanceSection()`、`stop()`，只在 5 个边界替身
+（`gatherState` / `_readCardsInfo` / `clickFound` / `waitLoad` + `captureQuizBlock` / `askAI`）。
+场景存在 `engine/fixtures/chapter-flow/incident-scenarios.json`，每条对应一次真机事故。
+`npm run test:chapter` 跑全量（现 18 个），`npm run replay <id>` 单跑并打印每拍输入与
+实际 outcome。用法见 `docs/CHAPTER-REPLAY.md`。
+
+**D-129：真机校准 11.3，推翻「容器 class 不可信」的判断**
+
+接主人在跑的插件内核（`~/.dsh/cx-learn/session.json` 的 `port`）做只读扫描：不播放、
+不答题、不提交，状态目录走临时目录。11.3 的真实形状是 5 个任务点交错：
+
+| # | 容器 class | 模块 | 播放器 |
+|---|---|---|---|
+| 0 | `ans-job-finished` | pdf | — |
+| 1 | 仅 `videoContainer` | video | `duration=null, readyState=0` |
+| 2 | 仅 `ans-attach-ct` | pdf | — |
+| 3 | 仅 `videoContainer` | video | `duration=null` |
+| 4 | `ans-attach-ct` + `aria-label=任务点未完成` | work（测验） | — |
+
+目录徽标口径：52 节里 51 节徽标为空，只有 11.3 是「1」——容器算出 4 个未完成，与
+服务端的 1 矛盾。**一度据此判断「要对空壳视频反复起播、应改用目录徽标当第一权威」，
+被回放推翻**：把 `work` 模块按实际存在建模后，引擎走的正是正确路径（测验作答 → 存
+草稿 → `quiz-all-answered` 结算 → 切节），`clicks` 里没有 `videoToggle`。上一轮的结论
+错在 fixture 漏建了测验模块，不是引擎缺陷。**故不改 D-085 的容器判据**。
+
+**D-130：`/api/cx-learn/ask` 与 `/ai-selftest` 判定不一致**
+
+默认配置 `{provider:"host", model:""}` 下 `/ai-selftest` 通（回「收到」2175ms），
+`/ask` 恒返回 `LLM_UNAVAILABLE: provider/model 未配置`。根因是 `doStream` 内部已调
+`resolveRoute` 自动解析空配置，而 `handleAsk` 在它前面多加了 `if (!provider || !model) throw`。
+删掉该前置判据，解析失败交给 `doStream`；响应体补 `provider` 与**实际解析出的** `model`
+（原来留空时回空串，日志 `model:""` 无从排查）。引擎子进程走 `/llm-ask`（`channel=session`
+不校验 provider/model），故实际运行不受影响 —— 但任何拿 `/ask` 测连接的地方都会误报。
+
+### 回放新增场景（18 → 18，本轮 +2）
+
+- `d129-shell-video-is-not-a-pending-task` —— 真机 11.3 形状：5 任务点交错、两个
+  video 未加载，目录只报 1 个待办 → 必须去处理测验，不许点空壳视频
+- `d120-issue2-green-at-88-cannot-cut-quiz-card` —— issue #2 真机序列：视频 88% 标绿
+  + 测验卡未做 → 并集不许判全绿，必须先去开测验；三拍钉住
+  `PLAYING` → `CHAPTER_QUIZ_OPENED` → `quiz-all-answered`
+
+### 守卫与变异
+
+- `M124`：已挂载测验不再被处理 → 掉到视频分支点空壳播放器 → `d129` 应红
+- `M125`：并集不再看「测验还没作答」→ issue #2 根因 2 → 应红
+- `M126`：并集出口不再尊重 `greenEarly` → issue #2 根因 1 → 应红
+
+⚠️ **诚实记录一个反直觉结果**：单独拆 `M125` 时 `d120` 场景**仍绿**。查日志确认并集门
+确实被走到，但 `D-124` 的「页面内嵌卷子」分支是第二条保险，单点失效不漏。**两道门
+同时拆**（回到 issue #2 原始状态）才变红。这是刻意保留的冗余，不是漏测。
+
+### 验证
+
+- 全量 92 个测试文件全过（971.2s）；`chapter-check` 18/18；`lessons-check` / `check-wiring`
+  / `check-selectors` / `release-guard` 全过；`git diff --check` 干净
+- `--scope=d120` 变异捕获 10/10
+- **本地测不出来、需要真机确认的**（已写入 issue #2 请复测者验证）：`[QUIZTAB]` 是否真
+  产出日志、`quizzesSaved > 0`、88% 标绿的真实时序、`/llm-ask` 端到端往返、vision 截图
+  是否生效、`askAIBatch` 格式抖动后的逐题降级、以及「视频已绿但一节没播」的节
+
+## [未发布] — 2026-12-09（D-126 章节主流程离线回放）
+
+### D-127 / D-128：把文档与非媒体出口也收进同一个决策点
+
+D-126 立起了共享出口，但**视频、文档、非媒体三条出口仍各自 `return`**，于是
+「视频刚播完先去开测验标签」这类顺序问题照样只能靠读代码发现。这一轮把剩下的
+出口也迁进来，并顺手让新回放暴露的两处旧账现形。
+
+**D-127：文档/非媒体走同一入口**
+
+- `_resolveSectionHandoff()` 现在同时处理「有结算理由」与「只有待办任务点」两种调用：
+  进节即绿（`media-ready`）、播完（`played-here`）、卡片并集就绪、无目标媒体的课件卡
+  （`no-target-card`）全部走它；`_ensureDocTasksDone(st, sec)` 接受预算好的任务点清单，
+  同拍不再重复探测。
+- 顺序按执行固定：**文档债 → 旧「播完」出口的测验/并集 → 结算**。视频刚播完时
+  先补齐本节文档，再打开测验标签（回放 `played-video-checks-documents-before-quiz-tab`）；
+  进节即绿那条路径本来就在入口前问过卡片并集，这里只补文档与结算。
+- 页面内嵌卷子（无标签）也先过文档闸门，不再因为题块先挂载就抢跑结算
+  （`inline-quiz-leaves-pending-document-first`）。
+- 目录点击失败后不再从答题去重分支重进：`_outcomeRecorded` 保存**首次结算理由**，
+  下一拍在风控/登录/人工验证检查之后直接重试导航，避免重复保存与重复记账
+  （`quiz-navigation-retry-keeps-saved-result`）。
+
+**D-128：用本节任务点解释本节待办数**
+
+切节瞬间 cards iframe 可能还挂着上一节的 `quiz` 任务点。旧 `_quizOnlyRemainder()`
+不看归属，于是「上一节残留的测验标签」会恰好解释掉本节的 `unfinish`，
+把本节真正没读完的 PDF 放过去（回放 `stale-quiz-label-cannot-explain-document-debt`，
+实测 `skipped:1` + 直接切节）。
+
+- 判据搬进 `section-decision.js#quizOnlyRemainder()`（纯函数，好被回放与变异盯住），
+  先按 `chapterId` 过滤任务点，全部来自其他节时返回 `inventory-from-other-section`；
+  整份清单都没有节 ID 时沿用旧探针的兼容口径。
+- `machine.js` 里的同名方法退化成取数（本节目录项 + 任务点清单），判据不再有两份。
+
+**验证**
+
+- 章节回放 16 个场景（新增 5 个），本机 ≈0.08 秒；`node scripts/chapter-check.cjs`。
+- 全量 92 个测试文件 + 引擎 `--self-test` 通过；`lessons-check` / `check-wiring` /
+  `check-selectors` / `release-guard` 通过。
+- 变异：新增 `M122`（导航重试）、`M123`（节归属过滤）；`M96`/`M97` 锚点跟着判据
+  迁到 `section-decision.js`，注入后仍全部变红。
+
+
+### D-126：让「改一个 bug 冒出另一个」在秒级被发现
+
+主人问：为什么每次改 bug 像东墙补西墙。根因不是某处写错，而是视频路径、卡片并集、
+测验跳过、文档任务点**各自都能判定「本节结束」并直接 return**，
+而当时的测试把 `advanceSection` 打桩、用正则断言源码 —— 只能证明「代码里有这句话」，
+证明不了「它在真实调用链里轮得到」。顺序问题从来没被执行验证过。
+
+**新增**
+
+- `engine/src/learn/section-decision.js`：纯函数 `decideSectionHandoff()`（5 条规则：
+  卷子已挂载→作答 / 有入口→打开 / 宽限内→等待 / 超宽限→交人工 / 否则→结算）
+  与 `savedQuizResult()`。
+- `engine/chapter-flow.test.cjs` + `engine/fixtures/chapter-flow/incident-scenarios.json`：
+  真 `tick()` 回放，只在 5 个边界换替身（`gatherState` / `_readCardsInfo` / `clickFound` /
+  `waitLoad`+`captureQuizBlock` / `askAI`）+ 假时钟。**加场景不用改代码**，只加 JSON。
+- `scripts/chapter-check.cjs`（全量，≈0.1 秒）、`scripts/replay-chapter.cjs`（单场景）、
+  `docs/CHAPTER-REPLAY.md`（使用方法）。
+- `npm run test:chapter` / `npm run replay -- <场景ID>`；CI 增加「章节主流程离线回放」一步。
+
+**顺带修掉的两个真 bug（回放跑出来的）**
+
+1. `_quizFilledFor`（防重复的交互标记）被切节闸门当成「测验已答完」的证据 →
+   答 1/2 也报 `quiz-all-answered`、`completed:0` 却报 `toc_end_reached`。
+   现在「防重复标记」与「本节实测答题结果」(`this._quizResult`) 彻底分开，
+   完成判据只看题目覆盖度（`answered === total`）。
+2. `WAIT_QUIZ_MOUNT` 原来只是普通「无进展」，会先撞 `maxConsecutiveFailures*3` 停机，
+   45 秒挂载宽限根本走不到。现在登记 `waiting:true`（走 `maxWaitTicks`），
+   等满后的结论落 `chapter-quiz-unreachable`，停机原因 `toc_end_quiz_unreachable`
+   （明确「知道但做不到，留给人工」，而不是「这门课跑完了」）。
+   新增配置 `safety.quizReachableGraceMs`（默认 45000，带范围校验）。
+
+**场景（7 个，全部真机事故形状）**：部分保存 / 干跑 / 全答完 /
+并集不许切播放中视频（D-069+D-120 组合）/ 卷子后挂载 / 宽限超时交人工 /
+导航重试只记一次账。
+
+---
+
+## [未发布] — 2026-12-07（D-120 / D-121 / D-122）
+
+### D-122：多选题真作答 + 章节测验的真实位置（真机 11.3）
+
+主人两次纠正我：「测试和视频在同一页上，就在最下面」。
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 1 | 题型只有 `judge`/`single` 两档 | 18 题里的 **6 道【多选题】**被当单选，只点一个选项 |
+| 2 | 批量分支对多选整块 `return` 丢弃 | 多选题**永远留空**，草稿等于空白卷 |
+| 3 | 多选走 `askAI`（单下标契约） | 就算不丢弃也只能点一个，必然是错的 |
+
+**修法**
+- `quizScan()` 题型三分类，`【多选题】/多项选择/多选题/（多选）` → `multi`（**多选最先判**）
+- 批量分支：多选答案存 `batchMulti[blockIndex]=indexList`，不再丢弃
+- 单题分支：`kind==='multi'` 独立走 `askAIBatch({type:'multi'})` 拿 `indexList`
+  —— `batchSize` 默认 1 时 `batchOn=false`，多选必须自己补这条通道
+- 点击：多选按 `indexList` 逐个点，单选/判断仍只点一个；任一次点击失败整题作废
+
+**真机结构（写进 DECISIONS，别再猜）**：章节测验不在标签页、也不在「作业」列表（那里只有 1 份「结课论文」），
+而是知识点页底部 `top=2676` 处的内嵌 work iframe
+（`ananas/modules/work/index.html` → `work/doHomeWorkNew?workAnswerId=…`，
+`.newTestTitle`「章节测验 待完成」、`.ceyan_name`「题量:18 满分:100.0」、`暂时保存`/`btnBlueSubmit()`）。
+`tabPresent:false` 只说明「没有标签」，**不等于「没有入口」**。
+
+**安全线未动**：`chapterQuizSubmitMode` 默认 `save`；有题没答成时放弃交卷（D-037）；
+多选无答案时一个选项都不点。主人规则：「无论什么题，都在没有绝对命令下只保存」。
+
+验证：`d122` **18 项全通过**；变异 M109–M112 **4/4 捕获**；`d119/d120/d085/d086/d101/d110` 全绿。
+
+### D-121：未完成标签的归属、「想答但没入口」不许空转（真机 11.3 现场）
+
+在 11.3 真机验证 D-120 时，主人当场看到**后台反复播放一个早已播完的视频**。查清了：
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 1 | `pageGreenVetoed` 把「整节未完成数」算到视频头上 | 11.3 的 `unfinish=1` 其实是**测验**，视频被冤枉 → 无限重播 |
+| 2 | 并集拦住却换不来动作 | D-120 让并集看见测验后，没入口的节变成「拦住→重播→再拦住」死循环 |
+
+**修法**
+- `mediaUnfinishedByServer()`：否决前先问**服务端把「未完成」标在谁身上**。
+  标签在媒体上 → 否决（D-085 保留）；**一个标签都没有** → 仍否决（不弱化旧防线）；
+  标签全在非媒体任务点上 → 不否决（视频被冤枉）
+- `_quizReachable()`：有「章节测验」标签、或还有卡片没采完 → 才拦住并集；
+  两者都没有 → 不拦、不猜、不假装处理过
+- 收尾理由新增 `chapter-quiz-unreachable`，并在 `evidence.classifyOutcome` 登记为**已知边界**
+  （与 `chapter-quiz-skipped` 同档）—— 「按策略不答」与「想答但没入口」必须能分开
+
+**真机硬结论**
+- D-120 的触发点**确实到达了 11.3**（`[QUIZTAB]` 有决策行）—— Issue #2 的「走不到」已修复
+- 但这一节**页面上没有测验入口**：`tabPresent:false`、DOM 无「测验」二字、只有 1 张卡
+- AI 通道 `AI_TRANSPORT_ERROR`（~17s 超时）→ 每题都按 D-038 留空，
+  **未提交、未存草稿、未点任何选项**
+
+**测试**：`d085` G9 + `d120` G11/G12（共 51 项）；变异 **M106–M108**，连同 M101–M105 共 **8/8 捕获**。
+
+**未做**：测验入口的发现与作答（需要「去课程测验/作业列表按章名匹配」这条新路径），
+AI 通道超时未排查。
+### D-120 / Issue #2
+
+### 主题：章节测验「走得到」—— 并集要看得见测验，出口要让给 greenEarly，只剩测验时主动去做
+
+GitHub [Issue #2](https://github.com/forgotfish/dsh-cx-learn/issues/2)（xlx924 2026-12-04）：
+`chapterQuiz:"submit"` + `ai.enabled:true` 跑两轮 22 节，章节测验**一次没被处理**，
+`[QUIZTAB]` 0 行、三个答题计数全 0。他给的三条诊断与代码指针逐条属实。
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 1 | 并集出口排在 `greenEarly` 之前 | 平台 88% 标绿就结算 → 后 12% 从未播放 |
+| 2 | 并集不看测验（测验卡 media=0/finished=0） | 「视频绿 + 测验没做」被判「全绿」 |
+| 3 | `maybeHandleChapterQuiz` 只在 `playedEnough` 分支 | 没播到判定线的节永远走不到答题 |
+
+**修法**
+- `_videoGreenEarly()` 抽成方法（两个调用方），`_trySettleByUnion` 先问它 → 不再抢在守卫之前结算
+- `_cardsUnionDone()` 认未作答的测验卡 → 不许判全绿
+- 新增 `_chapterQuizStep()`：本节只剩测验时**在视频路径之前**主动开测验作答
+  （四条判据：要作答 / 服务端确有未完成测验 / 没有未播媒体 / 文档欠账能被「只剩测验」解释）
+- `_quizAnswering()` 收敛「要不要答」这一个判据：**没配 AI 的 save/submit 等价 skip**（D-038），
+  避免「闸门拦住 + 测验不答」的死锁
+- D-119 的「只剩测验不滚文档」改成**与模式无关**（原来 save/submit 下照旧白烧 5 轮 ≈70s
+  再以 `doc_task_unfinished` 停掉整门课）
+
+**测试**：`engine/d120-chapter-quiz-reachability.test.cjs` **51 项**（12 组，含真机 11.3 形状）；
+`d119` 从 41 项扩到 **62 项**（G9 改为「模式 × 有无 AI」矩阵）；变异 **M101–M105 = 5/5 捕获**。
+
+**没做的**：真实机器上「AI 答题」这条链仍未端到端跑过（需要一门还有未做测验的课 + 真的 AI 通道）。
+本轮只保证「结构上走得到」，走通到哪一步要靠真机验收 —— 这一点写在 §验证待办里。
+
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 ## [0.4.0] — 2026-12-05
@@ -129,9 +370,6 @@ xlx924 在 12-04 19:28 验收了 Issue #1（已关闭），同时说「章节测
 - 41 小节 / 40 完成 / **11.3 只差那份章节测验**
 - 其余任务点（2 视频 + 2 PDF）全部完成
 - 测验按安全策略不自动作答 —— 这是**主人的决定**，不是引擎缺陷
-# Changelog
-
-本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 ---
 
@@ -1506,3 +1744,66 @@ node engine/chaoxing-autolearn.js --replay=REPRO1.xxx
 - 结构化日志、优雅停止、拟人化延迟。
 - 零 npm 依赖的 MCP stdio server（`cx_learn` / `cx_login`）。
 - DSH 插件形态：设置页 UI、进程生命周期管理、HTTP 接口。
+### D-123：多选题的选项结构（D-122 上真机仍答不了的真因）
+
+D-122 只改了「拿到 `indexList` 之后怎么点」，但**6 道多选题根本没进 `blocks`**：
+
+| 环节 | 事实 |
+|---|---|
+| 探针在 `doHomeWorkNew` 帧数题块 | `.TiMu.newTiMu` = **18** |
+| 走 `quizScan()` 后 `blocks` | **12** |
+| 少掉的 6 个 | 正好是多选题 |
+| 原因 | `optionsInBlock()` 只认 `li.font-cxsecret.before-after`，多选的 li 是 `before-after-checkbox` → `opts.length===0` → 整题被 `continue` 丢弃 |
+
+**真机结构差异（2026-12-08 实测）**
+
+| | 单选 / 判断 | 多选 |
+|---|---|---|
+| 题块 | `data="0"` | **`data="1"`** |
+| 选项 li | `font-cxsecret before-after` | **`before-after-checkbox`** |
+| 字母 | `span.num_option[data="A"]` | **无 num_option**，在 `aria-label` 开头 |
+| onclick | `addChoice(this)` | **`addMultipleChoice(this,1)`** |
+| `input[type=radio/checkbox]` | 0 | **0**（超星不用 input，选中态靠 li 的 class） |
+
+**修法**
+- 新增 `quizOptionFallbackSel: 'ul.Zy_ulTop > li'`：主选择器为空时按结构兜底
+- 题型**优先读题块 `data` 属性**（`data="1"`→multi，`data="0"`→判断题干定 judge/single），
+  题干正则仅作兜底 —— 站点自己的类型位比解析题干可靠
+- 删掉一段死代码（从 aria-label 取字母：字母本就按位置重编，读了不影响行为）
+
+**验证**：改后真机探针 `blocks:18`、`{"single":6,"multi":6,"judge":6}`；
+`d123` **15 项全通过**；变异 M113/M115/M116 **3/3 捕获**；`d122` 18 项全通过。
+
+**未做**：18 题端到端点选 + 存草稿尚未在真实卷子上跑过；卷子归属（标题写「10 第十章」却挂在 11.3）仍待按内容核对。
+
+### D-124 / D-125：真机端到端跑通（这一轮挖出 5 个串联故障）
+
+**D-124：引擎根本读不到「内嵌卷子」**
+- `_quizReachable` 只认「章节测验标签」或「还有卡片没扫完」，不认「题块已在页面上」→ 内嵌卷子被判「够不着」
+- `_chapterQuizStep` 同样只认标签，没有标签直接 `return null`
+- **最隐蔽的一条：结算块排在作答之前** —— 视频早绿时先结算并 return，`_chapterQuizStep` 永远轮不到
+- `index.js` 一直注入 `CX_AI_DRYRUN`/`CX_AI_VISION`，**引擎从不读** → `dryRun` 恒为 true → 作业页所有点选被拦掉
+- 另加「够不着先等 45 秒」宽限（券子要三层 iframe 依次挂载）
+
+**D-125：「每题都答完」= 绿（主人口径）**
+- 判据是题目覆盖度，不是交卷成功、不是平台任务点变绿
+- `quiz-all-answered` → `PLATFORM_INDEX` → `platformConfirmed`；只答一部分记 `quiz-partial-saved`（不算完成）
+
+**真机最终结果（11.3）**
+```
+answered:18 blocks:18 saveText:"暂时保存"   ← 只存草稿，未交卷
+by:"quiz-all-answered" tier:2 bucket:"platformConfirmed"
+sectionsCompleted:1 sectionsSkipped:0 ok:true stopReason:"toc_end_reached"
+```
+| 改前 | 改后 |
+|---|---|
+| `quiz-saved-draft` / `skippedUnsupported` | `quiz-all-answered` / `platformConfirmed` |
+| completed 0, skipped 1, `ok:false` + ⚠可疑 | completed 1, skipped 0, `ok:true` |
+
+**验证**：`d123` 15 项、`d125` 22 项、`d122` 18 项、`d101` 34 项全通过；
+变异 d122 3/3、d123 3/3；全量 **91 文件 0 失败**；lessons 15 / selectors 10 / wiring 182 / d107 10
+
+**遗留**
+- `outcomes[].chapterId` 记的是目录 id（1204559755），与 studentstudy 的 knowledge id（1204559796）不是同一层级 —— 既有噪声，不影响判定
+- 卷子标题写「10 第十章」，但 quiz 任务点确实挂在 11.3 的卡片上（该卡只有这一个 work iframe）→ 归属按位置成立
+- TOC 仍显示 1 项未完成（存草稿不让任务点变绿）→ 下次运行还会再进 11.3 重答一遍，尚未做跨轮记忆

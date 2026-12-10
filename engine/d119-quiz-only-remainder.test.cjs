@@ -221,29 +221,60 @@ const TP = (kind, finished, iconLabel, oid) => ({ kind, finished, iconLabel: ico
   }
 
   /* ================================================================ G9 */
-  console.log('== G9. 开了 AI 答题（save/submit）→ 这个出口必须**关掉**（Issue #2） ==');
+  console.log('== G9. 模式 × 有没有 AI：该作的题不许被吞，不该作的题不许死锁（Issue #2 / D-120） ==');
   {
     /* Issue #2（xlx924 2026-12-04）：`chapterQuiz:"submit"` + AI 开着跑两轮，
-       章节测验一次没被处理。如果 D-119 的出口在 submit 模式下也放行，
+       章节测验一次没被处理。如果 D-119 的出口在这种情形下也放行，
        就等于把"本就该作答的测验"当成"策略跳过"吞掉 —— 让 #2 更严重。
-       所以：非 skip 模式下一律不放行，也不短路文档循环。 */
-    for (const mode of ['save', 'submit', 'none']) {
-      process.env.CX_QUIZ_MODE = mode;
-      const m = mk();
-      scene(m, VIDEOS.concat([
-        TP('ppt', false, '', 'aaaa1111'), TP('ppt', false, '', 'bbbb2222'),
-        TP('quiz', false, '任务点未完成', 'quiz1'),
-      ]), 1);
-      eq(m._chapterQuizMode(), mode, '  当前策略=' + mode);
-      const gate = m._sectionExitGate(m._lastState);
-      ok(gate.ok === false, '★★ ' + mode + '：闸门不放行（不许把要做的测验吞掉）', gate.by);
-      eq(gate.by, 'quiz-pending-not-skipped', '  ' + mode + '：理由是 quiz-pending-not-skipped');
-      ok(m._quizOnlyRemainder(m._lastState).only === true,
-        '  ' + mode + '：判据本身仍然识别出"只剩测验"（只是不许在这个策略下放行）');
-      const step = await m._ensureDocTasksDone(m._lastState);
-      ok(step !== null, '  ' + mode + '：文档循环不被短路（沿用旧行为）');
+
+       ★ D-120 把判据从「模式」换成「模式 **且** 配了 AI」（`_quizAnswering()`），
+       因为 handleQuiz 里有一条更靠前的规则（D-038 主人原话「没配 AI 通道时…直接不答」）：
+       没配 AI 的 save/submit 在作答层等价于 skip。旧判据只看模式，会造出死锁：
+       闸门永远不放行，而测验又永远不会被答 —— 这一节永远结不了论。
+       所以两种情形要**分开钉住**：
+
+         有 AI → 闸门拦住（不许吞掉），并且文档循环也要短路（滚 PDF 是白烧）
+         无 AI → 等价 skip：闸门放行（strategy=policy），文档循环同样短路，
+                 绝不允许「拦住但不答」造成空转 */
+    const AI_KEYS = ['CX_LLM_ASK_URL', 'CX_LLM_MODEL'];
+    const savedAi = AI_KEYS.map((k) => process.env[k]);
+
+    for (const withAi of [true, false]) {
+      for (const mode of ['save', 'submit', 'none']) {
+        process.env.CX_QUIZ_MODE = mode;
+        if (withAi) process.env.CX_LLM_ASK_URL = 'http://127.0.0.1:1/api/cx-learn/llm-ask';
+        else AI_KEYS.forEach((k) => { delete process.env[k]; });
+
+        const m = mk();
+        scene(m, VIDEOS.concat([
+          TP('ppt', false, '', 'aaaa1111'), TP('ppt', false, '', 'bbbb2222'),
+          TP('quiz', false, '任务点未完成', 'quiz1'),
+        ]), 1);
+        const tag = mode + (withAi ? '+AI' : '+无AI');
+        eq(m._chapterQuizMode(), mode, '  当前策略=' + mode);
+        eq(m._quizAnswering(), withAi, '  ' + tag + '：_quizAnswering()=' + withAi);
+
+        const gate = m._sectionExitGate(m._lastState);
+        if (withAi) {
+          ok(gate.ok === false, '★★ ' + tag + '：闸门不放行（不许把要做的测验吞掉）', gate.by);
+          eq(gate.by, 'quiz-pending-not-skipped', '  ' + tag + '：理由是 quiz-pending-not-skipped');
+        } else {
+          /* 没 AI = 不答（D-038）。这时若还拦住，本节永远结不了论 → 死锁，所以必须放行。 */
+          ok(gate.ok === true, '★★ ' + tag + '：等价 skip → 闸门放行（否则死锁）', gate.by);
+          eq(gate.by, 'chapter-quiz-policy', '  ' + tag + '：按策略留空收尾');
+        }
+        ok(m._quizOnlyRemainder(m._lastState).only === true,
+          '  ' + tag + '：判据本身仍识别出「只剩测验」');
+
+        /* ★ D-120：文档短路**与模式无关**。原来只在 skip 时短路，
+           save/submit 下照旧滚 5 轮 ≈70s 才用 doc_task_unfinished 停整门课；
+           而「只剩测验」是服务端结论，跟我们要不要答这道题无关 —— 滚 PDF 永远是白烧。 */
+        const step = await m._ensureDocTasksDone(m._lastState);
+        eq(step, null, '  ' + tag + '：文档循环被短路（不许白烧 5 轮）');
+      }
     }
     process.env.CX_QUIZ_MODE = 'skip';
+    AI_KEYS.forEach((k, i) => { if (savedAi[i] === undefined) delete process.env[k]; else process.env[k] = savedAi[i]; });
   }
 
   /* ================================================================ G8 */
