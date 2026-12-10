@@ -37,9 +37,48 @@ const MESSAGE = msgArg ? msgArg.slice('--message='.length) : '';
 
 function log(s) { process.stdout.write(s + '\n'); }
 function die(s, code) { console.error('\n✗ ' + s); process.exit(code || 1); }
+
+/* ★ 2026-12-10（同 publish-public.cjs 的修复）：代理必须显式传给子进程。
+ *
+ * 现象：走到「打 tag 并推送公开仓」时 clone 失败：
+ *   fatal: unable to access '...': Recv failure: Connection was reset
+ * 根因：`http.proxy` 配在仓库 `.git/config`，但这里 clone 到临时目录、
+ * cwd 不在该仓库内，子进程退回全局配置 —— 那里没有代理，于是去直连
+ * GitHub 真实 IP（GIT_TRACE_CURL 实测 Trying 20.6.7.17:443 后 21s 超时）。
+ *
+ * 修法：从 ROOT 读出 http(s).proxy，用 GIT_CONFIG_COUNT/KEY_n/VALUE_n
+ * 注入子进程环境（git 官方一次性配置注入），不改持久配置、不碰 Clash。
+ * 代理为空时行为与原实现完全一致。 */
+function repoProxy() {
+  const q = (key) => {
+    const r = spawnSync('git', ['config', '--get', key], { cwd: ROOT, encoding: 'utf8' });
+    return String(r.stdout || '').trim();
+  };
+  const http = q('http.proxy');
+  return { http, https: q('https.proxy') || http };
+}
+
+function gitEnv() {
+  const env = { ...process.env };
+  const { http, https } = repoProxy();
+  const pairs = [];
+  if (http) pairs.push(['http.proxy', http]);
+  if (https) pairs.push(['https.proxy', https]);
+  if (pairs.length) {
+    env.GIT_CONFIG_COUNT = String(pairs.length);
+    pairs.forEach(([k, v], i) => {
+      env['GIT_CONFIG_KEY_' + i] = k;
+      env['GIT_CONFIG_VALUE_' + i] = v;
+    });
+  }
+  return env;
+}
+
 function run(cmd, cmdArgs, opts) {
   const o = opts || {};
-  const r = spawnSync(cmd, cmdArgs, { cwd: ROOT, encoding: 'utf8', stdio: o.inherit ? 'inherit' : 'pipe' });
+  const r = spawnSync(cmd, cmdArgs, {
+    cwd: ROOT, encoding: 'utf8', stdio: o.inherit ? 'inherit' : 'pipe', env: gitEnv(),
+  });
   return r;
 }
 function node(scriptArgs, inherit) {
