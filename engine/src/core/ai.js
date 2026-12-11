@@ -152,6 +152,17 @@ async function decide(input) {
     return {
       ok: false, index: -1, letter: '', confidence: 'low', model: usedModel, ms,
       code: lastErr ? 'AI_TRANSPORT_ERROR' : 'AI_EMPTY',
+      /* ★ D-131（2026-12-11，issue #2 复测要求第 3 条）：**把上游错误带出来**。
+         以前只记「非 2xx」，503 的 body 被吞掉，日志里完全看不出是插件内部错误
+         —— xlx924 为此白推了一整轮（32 次 AI_TRANSPORT_ERROR，实际是
+         `sc.wait is not a function`，他得自己去打两条路由才定位到）。
+         字段：
+           · error       上游 message（截断 300）
+           · upstreamCode 上游自带的 code（createTransport 给 ALL_PROVIDERS_FAILED，
+                          宿主 503 给 LLM_ERROR / LLM_UNAVAILABLE / SESSION_*）
+         不影响 ok/index 契约，只加字段。 */
+      error: lastErr ? String((lastErr && lastErr.message) || lastErr).slice(0, 300) : '',
+      upstreamCode: lastErr && lastErr.code ? String(lastErr.code).slice(0, 80) : '',
     };
   }
 
@@ -324,6 +335,9 @@ async function decideBatch(input) {
     return {
       ok: false, code: lastErr ? 'AI_TRANSPORT_ERROR' : 'AI_EMPTY',
       answers: [], unresolved: [], dropped: [], model: usedModel, ms,
+      /* D-131：同 decide()，把上游错误带出来（批量通道同样会被吞 503 body）。 */
+      error: lastErr ? String((lastErr && lastErr.message) || lastErr).slice(0, 300) : '',
+      upstreamCode: lastErr && lastErr.code ? String(lastErr.code).slice(0, 80) : '',
     };
   }
 

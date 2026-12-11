@@ -439,21 +439,42 @@ function pluginPortNum() {
 export async function resolveRoute(llm, provider, model) {
   let p = String(provider || '').trim()
   let m = String(model || '').trim()
+  /* ★ D-131（issue #2 复测第 4 条）：**把探测过程记下来**。
+     原来失败只给一句「宿主没有可用的 provider/model（配置留空且自动探测失败）」，
+     1.7ms 就返回 —— 到底是 llm 服务没有 listProviders、返回空列表、还是抛错，
+     调用方完全看不出来，只能自己进去翻。复测者明确要求两个通道的报错都要可行动。 */
+  const diag = { askedProvider: p, askedModel: m }
   if (!p || p === 'host') {
-    try {
-      const list = typeof llm.listProviders === 'function' ? await llm.listProviders() : []
-      const first = Array.isArray(list) && list.length ? list[0] : null
-      if (first) p = String(first.id || first.name || '')
-    } catch { /* 拿不到就保持空，下面报错 */ }
+    if (!llm || typeof llm.listProviders !== 'function') {
+      diag.providers = 'llm 服务没有 listProviders 方法'
+    } else {
+      try {
+        const list = await llm.listProviders()
+        diag.providers = Array.isArray(list) ? ('返回 ' + list.length + ' 个') : ('返回非数组: ' + typeof list)
+        const first = Array.isArray(list) && list.length ? list[0] : null
+        if (first) p = String(first.id || first.name || '')
+        else diag.providers += '（空列表）'
+      } catch (e) {
+        diag.providers = 'listProviders 抛错: ' + String((e && e.message) || e).slice(0, 120)
+      }
+    }
   }
   if (p && !m) {
-    try {
-      const list = typeof llm.listModels === 'function' ? await llm.listModels(p) : []
-      const first = Array.isArray(list) && list.length ? list[0] : null
-      if (first) m = String(first.id || first.name || '')
-    } catch { /* 同上 */ }
+    if (!llm || typeof llm.listModels !== 'function') {
+      diag.models = 'llm 服务没有 listModels 方法'
+    } else {
+      try {
+        const list = await llm.listModels(p)
+        diag.models = Array.isArray(list) ? ('返回 ' + list.length + ' 个') : ('返回非数组: ' + typeof list)
+        const first = Array.isArray(list) && list.length ? list[0] : null
+        if (first) m = String(first.id || first.name || '')
+        else diag.models += '（空列表）'
+      } catch (e) {
+        diag.models = 'listModels(' + p + ') 抛错: ' + String((e && e.message) || e).slice(0, 120)
+      }
+    }
   }
-  return { provider: p, model: m }
+  return { provider: p, model: m, diag }
 }
 
 /** 把 `data:<mime>;base64,<data>` 拆成 { mediaType, base64 }；非法返回 null。 */
@@ -570,7 +591,8 @@ async function doStream(opts, useImage) {
 
   const route = await resolveRoute(llm, opts.provider, opts.model)
   if (!route.provider || !route.model) {
-    const e = new Error('宿主没有可用的 provider/model（配置留空且自动探测失败）')
+    /* D-131：把探测过程一起带出去，别再只给一句「自动探测失败」。 */
+    const e = new Error('宿主没有可用的 provider/model（配置留空且自动探测失败）。探测过程：' + JSON.stringify(route.diag || {}))
     e.code = 'LLM_UNAVAILABLE'; throw e
   }
 
@@ -626,6 +648,12 @@ async function callLlm(opts) {
 function llmErrCode(e) {
   const code = e && e.code
   if (code === 'LLM_TIMEOUT' || code === 'LLM_UNAVAILABLE' || code === 'LLM_EMPTY' || code === 'SESSION_UNAVAILABLE') {
+    return code
+  }
+  /* D-131：能力不匹配要让调用方**一眼看出是版本问题**，不要混进笼统的 LLM_ERROR。
+     issue #2 里 32 次失败全被记成 AI_TRANSPORT_ERROR，排查绕了一大圈才定位到
+     `sc.wait is not a function` —— 错误码必须能区分「版本不支持」和「模型没答」。 */
+  if (code === 'SESSION_API_UNSUPPORTED' || code === 'SESSION_FOLLOW_FAILED') {
     return code
   }
   return 'LLM_ERROR'
@@ -719,6 +747,219 @@ export async function ensureQaSession(ctx, cfg) {
   }
 }
 
+/* ============================================================================
+ * ★★ D-131（2026-12-11，issue #2 真机复测 P0）：`sessionController.wait` 不是所有
+ * DSH 版本都有，缺了会让 AI 通道 **100% 静默失败**。
+ *
+ * 实测事实（xlx924 复测 0.4.1，DSH **0.2.1-rc.5**）：
+ *   `/ai-selftest` 的 steps 里 services / session 两步都成功（拿到了 sessionId），
+ *   崩在下一步 `sc.wait(...)` → `TypeError: sc.wait is not a function` → 被 catch 包成
+ *   503 `{code:'LLM_ERROR'}` → 引擎记 AI_TRANSPORT_ERROR。
+ *   **32 次调用 32 次失败、整轮 0 完成**，而 `model:""` 让人误判成空配置问题。
+ *
+ * 他解包核对了 0.2.1-rc.5 的公开方法表（24 个），**没有 `wait`**。
+ * 本机 0.2.2-rc.5 的 `lib/typert.host.js` 里有：
+ *     @Remote wait(request: SessionWaitRequest, signal): Promise<SessionWaitValue>
+ *     @Remote({mode:'stream'}) follow(request: SessionFollowRequest, signal): AsyncIterable<SessionFollowFrame>
+ *   → `wait` 是 0.2.2 才加的，`follow` 两版都有。
+ *
+ * 所以：能力探测 → 有 wait 用 wait（**保持原行为，已有测试不变**）；
+ * 没有就退到 follow；两个都没有才抛**可读**错误（列出实际有哪些方法），绝不裸 TypeError。
+ *
+ * follow 的语义（读 0.2.2-rc.5 源码 lib/index.js:2578）：
+ *   · 先 yield 一个 opening 快照 `{type:'snapshot', header, projections, cursor, records, hasMore}`，
+ *     其中 records 由 `pageRecords()` 产出、形状是 `{type:'event', event}`（entryFor）——
+ *     与 extractAssistantText 期待的 records **完全一致**，所以能复用同一套提取逻辑。
+ *   · 之后 `yield* queue.items()` 产出增量事件帧。监听器在取快照**之前**就订阅了，
+ *     并 `setCursor(opening.cursor)`，所以快照与增量之间**无空洞**。
+ *   · request 用 `address:{kind:'session', sessionId}`；`assistantStream:true` 会多带
+ *     「cursorless 的展示帧」，我们要的是 durable 事件，故传 false。
+ * ==========================================================================*/
+
+/** 我们依赖的 sessionController 方法（不同 DSH 版本不一致，缺哪个都要能说清）。 */
+const SESSION_API_METHODS = [
+  'create', 'prompt', 'wait', 'follow', 'cancel', 'state', 'page', 'events', 'inspect', 'list',
+]
+
+/** 探测 sessionController 实际具备哪些方法。永不抛错。 */
+export function probeSessionApi(sc) {
+  const available = []
+  const missing = []
+  for (const name of SESSION_API_METHODS) {
+    if (sc && typeof sc[name] === 'function') available.push(name)
+    else missing.push(name)
+  }
+  return { available, missing, hasPrompt: available.includes('prompt'), hasWait: available.includes('wait'), hasFollow: available.includes('follow') }
+}
+
+/** 缺关键方法时抛的**可读**错误（替代裸 TypeError: sc.wait is not a function）。 */
+function sessionApiUnsupported(need, probe) {
+  const e = new Error(
+    '当前 DSH 的 sessionController 不支持 ' + need.join(' + ') + '。' +
+    '实际可用方法：[' + (probe.available.join(', ') || '无') + ']；缺失：[' + probe.missing.join(', ') + ']。' +
+    '已知版本差异：本机 DSH 0.2.2-rc.5 有 wait + follow；issue #2 复测者 0.2.1-rc.5 有 follow 但无 wait。' +
+    '请升级 DSH，或在 config.ai.channel 改用 direct 通道。'
+  )
+  e.code = 'SESSION_API_UNSUPPORTED'
+  return e
+}
+
+/** 事件是否在 afterSeq 之后（seq 缺失时按「之后」处理，交给下游取最后一条）。 */
+function isAfterSeq(ev, afterSeq) {
+  if (!ev || typeof ev !== 'object') return false
+  return typeof ev.seq !== 'number' || ev.seq > afterSeq
+}
+
+/** 从一个 follow 帧里抠出事件，塞成 extractAssistantText 期待的 `{type:'event', event}`。 */
+function collectFrameEvents(frame, out) {
+  if (!frame || typeof frame !== 'object') return 0
+  let n = 0
+  const push = (ev) => {
+    if (!ev || typeof ev !== 'object') return
+    out.push({ type: 'event', event: ev })
+    n++
+  }
+  /* opening 快照 / 分页帧：{ records: [{type:'event', event}] } */
+  if (Array.isArray(frame.records)) {
+    for (const r of frame.records) push(r && r.event ? r.event : r)
+  }
+  /* 单条事件帧：{ type:'event', event } */
+  if (frame.event && typeof frame.event === 'object') push(frame.event)
+  /* 裸事件帧：自带 seq + 业务 type（排除帧自身的包装类型） */
+  if (typeof frame.seq === 'number' && typeof frame.type === 'string'
+      && frame.type !== 'event' && frame.type !== 'snapshot') {
+    push(frame)
+  }
+  /* 有的版本把增量放在 events 数组里 */
+  if (Array.isArray(frame.events)) {
+    for (const e of frame.events) push(e && e.event ? e.event : e)
+  }
+  return n
+}
+
+/** records 里是否已有 afterSeq 之后的 assistant/message。 */
+function hasAssistantAfter(records, afterSeq) {
+  for (const r of records) {
+    const ev = r && r.event
+    if (!ev || ev.type !== 'assistant/message') continue
+    if (isAfterSeq(ev, afterSeq)) return true
+  }
+  return false
+}
+
+/** 收到 assistant/message 后再静默这么久就收束（防止多轮/分片漏最后一条）。 */
+const FOLLOW_SETTLE_MS = 350
+
+/* ★ 关于收束定时器（2026-12-11 实测两次踩坑，教训写在这里）：
+   · **不能 unref** —— 它是承重定时器，决定 race 何时收束。unref 之后，在没有其它活跃
+     句柄的进程里（引擎子进程、测试）Node 会在它触发前直接退出，await 永不返回，
+     表现为「静默 exit 0、什么都没做」。
+   · **必须能在退出时清掉** —— 否则提前 break（帧 done / follow 抛错）时，那个最长
+     120s 的定时器还挂着，会把事件循环一直吊住，引擎子进程迟迟退不出去。
+   所以 waitViaFollow 内部用局部可取消版本，不用模块级的裸定时器。 */
+
+/**
+ * `wait` 不存在时的替代实现：prompt 之后用 `follow` 拿回复。
+ * 返回值形状与 `sc.wait()` 对齐（`{reason, output:{records}}`），调用方无需分支。
+ *
+ * 收束条件：出现 afterSeq 之后的 assistant/message 且静默 FOLLOW_SETTLE_MS。
+ * 整体超时由调用方的 AbortController 负责（abort 会让 follow 抛错，这里兜住并保留已拿到的）。
+ *
+ * ★ 教训（D-034）：**绝不能留下 unhandled rejection** —— 它会变成 `dsh: fatal load failure`
+ *   把整个桌面端弹重启。所以 race 里输掉的那条 promise 一定挂 catch / onRejected。
+ */
+export async function waitViaFollow(sc, { sessionId, afterSeq, timeoutMs } = {}, signal) {
+  const wantAfter = Number.isFinite(Number(afterSeq)) ? Number(afterSeq) : 0
+  const records = []
+  let reason = 'timeout'
+  let sawAssistant = false
+
+  if (typeof sc.follow !== 'function') throw sessionApiUnsupported(['follow'], probeSessionApi(sc))
+
+  let it
+  try {
+    it = sc.follow({
+      address: { kind: 'session', sessionId },
+      assistantStream: false,
+      /* ★ maxMessages 默认只有 50（resolveHistoryRequest: `request.maxMessages ?? 50`）。
+         答题会话是一问一答累积的：一门课 100 道题就是 200+ 条消息，默认 50 会让
+         opening 快照盖不住最新回复。放宽到 400，仍是有界的。
+         残留风险（已评估，接受）：若模型在 prompt() 返回后、follow() 建好开场游标之前
+         就答完，回复会落在快照里而不是增量帧里；实测模型应答是秒级、follow 建流是毫秒级，
+         窗口可忽略，且我们还会按 afterSeq 取「最后一条」。 */
+      maxMessages: 400,
+    }, signal)
+  } catch (e) {
+    /* follow 存在但**初始化就抛错**（会话已死 / 版本不认 address 形状等）。
+       ★ 不能掩盖成 LLM_TIMEOUT —— 那是「模型没按时答」的意思，会把排查带偏。
+       原样带出 code，并补一句「是谁炸的」。askViaSession 的 catch 会据此重置会话。 */
+    const wrapped = new Error('sessionController.follow() 初始化失败：' + String((e && e.message) || e))
+    wrapped.code = (e && e.code) || 'SESSION_FOLLOW_FAILED'
+    wrapped.cause = e
+    throw wrapped
+  }
+  const iter = it && typeof it[Symbol.asyncIterator] === 'function' ? it[Symbol.asyncIterator]() : it
+  if (!iter || typeof iter.next !== 'function') {
+    throw sessionApiUnsupported(['follow(AsyncIterable)'], probeSessionApi(sc))
+  }
+
+  const drain = (frame) => {
+    const n = collectFrameEvents(frame, records)
+    if (n > 0) sawAssistant = hasAssistantAfter(records, wantAfter)
+    return n
+  }
+
+  /* ★ 记下当前挂着的收束定时器，退出时必须清掉。
+     否则提前 break（帧 done / follow 抛错）时，那个最长 120s 的定时器还挂着，
+     会把事件循环一直吊住 —— 引擎子进程会因此迟迟退不出去。 */
+  let settleTimer = null
+  const sleepCancelable = (ms) => new Promise((resolve) => { settleTimer = setTimeout(resolve, ms) })
+
+  try {
+    /* 1) opening 快照：prompt 之后、follow 之前落进历史的回复就在这里 */
+    const first = await iter.next()
+    if (!first.done) drain(first.value)
+    /* 2) 增量帧：等到 assistant/message 且静默，或整体超时 */
+    for (;;) {
+      const windowMs = sawAssistant ? FOLLOW_SETTLE_MS : Math.max(200, Number(timeoutMs) || 120000)
+      const pending = iter.next()
+      pending.catch(() => { /* 兜底：避免 race 输掉后成为 unhandled rejection */ })
+      const step = await Promise.race([
+        pending.then((r) => ({ frame: r }), (err) => ({ err })),
+        sleepCancelable(windowMs).then(() => ({ tick: true })),
+      ])
+      if (step.err || step.tick || (step.frame && step.frame.done)) {
+        reason = sawAssistant ? 'idle' : 'timeout'
+        break
+      }
+      drain(step.frame.value)
+    }
+  } catch (_) {
+    /* 调用方 abort（超时）→ follow 抛错；已拿到的 records 仍然可用 */
+    reason = sawAssistant ? 'idle' : 'timeout'
+  } finally {
+    /* ★ 清掉还挂着的收束定时器，别让它把事件循环吊住。 */
+    try { if (settleTimer) clearTimeout(settleTimer) } catch { /* ignore */ }
+    /* ★★ 2026-12-11 实测踩坑：**绝不能 await iter.return()**。
+       生成器若正卡在一个永不 settle 的 await 上（真实 follow 会一直跟随会话，
+       不会自己结束），return 请求会排在那个未完成的 next 之后 → 永不 settle。
+       一旦 await 它，事件循环里就只剩它自己 → Node 判定无事可做、
+       **进程静默 exit 0，await 永不返回**（实测：测试跑到第 3 节直接消失，无报错）。
+       所以只发起回收、不等待，并挂 catch 防止 unhandled rejection。 */
+    try {
+      if (iter && typeof iter.return === 'function') {
+        const ret = iter.return()
+        if (ret && typeof ret.catch === 'function') ret.catch(() => { /* ignore */ })
+      }
+    } catch { /* ignore */ }
+  }
+
+  return {
+    reason,
+    output: { records: records.filter((r) => isAfterSeq(r && r.event, wantAfter)) },
+  }
+}
+
 /**
  * 从 wait 的 output.records 里提取「最后一条 assistant/message」的文本。
  * 纯函数，返回 { text, maxSeq }。content 非数组/缺失 → 该条视为空串。
@@ -753,6 +994,11 @@ export async function askViaSession(ctx, cfg, { prompt, image, provider, model, 
   if (!sc) {
     const e = new Error('sessionController 不可用'); e.code = 'SESSION_UNAVAILABLE'; throw e
   }
+  /* ★ D-131：先探测能力。旧代码直接 `sc.wait(...)`，在 0.2.1-rc.5 上是
+     `TypeError: sc.wait is not a function`（AI 通道 100% 失败且报错不可读）。 */
+  const probe = probeSessionApi(sc)
+  if (!probe.hasPrompt) throw sessionApiUnsupported(['prompt'], probe)
+  if (!probe.hasWait && !probe.hasFollow) throw sessionApiUnsupported(['wait', 'follow'], probe)
   const content = [{ type: 'text', text: String(prompt || '') }]
   if (image) {
     content.push({ type: 'image', mediaType: 'image/png', data: String(image).replace(/^data:[^,]+,/, '') })
@@ -772,7 +1018,9 @@ export async function askViaSession(ctx, cfg, { prompt, image, provider, model, 
       mode: 'queue',
       content,
     }, ac.signal)
-    const w = await sc.wait({ sessionId: s.sessionId, timeoutMs, afterSeq: _qaLastSeq }, ac.signal)
+    const w = probe.hasWait
+      ? await sc.wait({ sessionId: s.sessionId, timeoutMs, afterSeq: _qaLastSeq }, ac.signal)
+      : await waitViaFollow(sc, { sessionId: s.sessionId, timeoutMs, afterSeq: _qaLastSeq }, ac.signal)
     if (w && w.reason === 'timeout') {
       const e = new Error('会话应答超时'); e.code = 'LLM_TIMEOUT'; throw e
     }

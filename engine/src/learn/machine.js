@@ -456,6 +456,14 @@ class LearnMachine {
     logger.error('FATAL', code === 'HUMAN_VERIFICATION' ? msg : 'FATAL: ' + code + ' — ' + msg, meta);
     if (code === 'HUMAN_VERIFICATION') logger.error('FATAL', '按安全策略立即停止，不做任何绕过尝试');
     if (code === 'UNRECOGNIZED_PAGE') logger.error('FATAL', '诊断信息: ' + JSON.stringify(this.lastDiagnostics()).slice(0, 1200));
+    /* ★ D-131：CDP_TIMEOUT 也要带诊断 —— 但重点是让人**别去改选择器**。
+       issue #2 收尾就是通道断（Page.getFrameTree 卡 36s）被报成 UNRECOGNIZED_PAGE，
+       诊断里 topUrl/tocFound/frames 全是好的，看的人会白去翻 DOM。 */
+    if (code === 'CDP_TIMEOUT') {
+      logger.error('FATAL', '诊断信息: ' + JSON.stringify(this.lastDiagnostics()).slice(0, 1200));
+      logger.error('FATAL', '这是 CDP 通道故障，不是页面不认识 —— 页面结构大概率是好的。'
+        + '请先查浏览器/CDP 端口/内存/连接是否还在，再考虑页面改版。');
+    }
     const resume = this._resumeInfo();
     if (code === 'LOGIN_REQUIRED' && resume) {
       logger.error('FATAL', '会话被平台判失效 —— 下次登录后从该节继续即可（进度在服务端，不会丢）', {
@@ -1509,7 +1517,13 @@ class LearnMachine {
       transport,
     });
     if (r && !r.ok && r.code) {
-      logger.warn('QUIZ', 'AI 未给出可用答案，回退原逻辑', { code: r.code, model: r.model, ms: r.ms });
+      /* D-131：把上游 error/upstreamCode 也打出来。原来只有 {code, model, ms}，
+         503 的 body 被吞掉，日志里看不出是 `sc.wait is not a function` 这种插件内部错误。
+         排查时只需要 grep 这一行，不用再去手工打宿主路由。 */
+      const logFields = { code: r.code, model: r.model, ms: r.ms };
+      if (r.error) logFields.error = r.error;
+      if (r.upstreamCode) logFields.upstreamCode = r.upstreamCode;
+      logger.warn('QUIZ', 'AI 未给出可用答案，回退原逻辑', logFields);
     }
     return r && r.ok && r.index >= 0 ? r.index : -1;
   }
@@ -1847,6 +1861,43 @@ class LearnMachine {
       /* 1) 视频优先：还有没播完的媒体任务点 → 回去播（D-115 / Issue #1） */
       const pv = this._sectionPendingVideos(st);
       if (pv && pv.ok && Array.isArray(pv.pending) && pv.pending.length) return null;
+
+      /* 1b) ★★ D-131（issue #2 第 7 节）：**媒体被 D-085 否决时，本步必须让位。**
+         【死锁现场（xlx924 真机，7 节）】
+           04:29:38 PLAYING 视频播放中 {"progress":0.1,"currentTime":0.8,"duration":953.5}
+           04:29:39 D-085：页内绿标与目录矛盾 → 判定为假绿，**继续播**
+           04:29:44 D-120：还有章节测验没作答 → **先去做测验**
+           04:29:52 本节结算：本次没播过 → skipped+1 {"played":false,"maxAdvanceSec":0}
+         两条守卫互相抵消，代价是**视频一帧没播**。
+
+         【为什么会抵消】
+           上面第 1 步用的是 `_sectionPendingVideos` —— **页内 `finished` 口径**，
+           视频任务点带 ans-job-finished 就算「没有待播视频」，于是放行去测验；
+           而 D-085 用的是**目录 + 进度**口径，判这个绿是假的、要求继续播。
+           两个口径打架时，谁后执行谁赢 —— D-120 抢走了播放。
+
+         【为什么让位的是 D-120 而不是削弱 D-085】
+           我先试过反过来改（让 D-085 在「未完成非媒体任务点够解释 unfinish」时不否决），
+           **全量测试当场撞红 `engine/d085-green-veto.test.cjs` 5 项**：
+           D-085 的真机事故原型（video 绿 + document 未完成 + unfinish=1 + 进度 3.4%）
+           与 xlx924 现场**数据形状完全一样**，那条规则分不开「账记在测验上」和
+           「账记在视频上」，只会把一次真机事故换来的保护整个撤掉（22 节全跳过、0 错误）。
+           已撤销，改法见 judge.js 里的留档注释。
+
+         【收敛性】
+           否决只在进度 < greenVetoMinProgress（默认 30%）时成立；视频真播起来、
+           进度越过 30% 后否决自然消失，D-120 下一拍就能接手 —— 不会无限重播，
+           代价只是「宁可多播一次」，与 D-085 自己的取向一致。 */
+      const vt = this._videoTaskDone(st);
+      if (vt && vt.vetoed === true) {
+        this._logThrottled('d120_yield_to_media_veto', 20000, () => {
+          logger.info('ADVANCE', 'D-131：媒体被 D-085 判为假绿（目录/进度口径）→ D-120 让位，先把视频播掉', {
+            title: this._currentTitle, by: vt.by,
+            note: '避免 D-085「继续播」与 D-120「先做测验」互相抵消；视频越过判定线后本步自动恢复',
+          });
+        });
+        return null;
+      }
 
       /* 2) 服务端清单里必须有未完成的测验；读不到就不猜 */
       const pq = this._pendingQuizTasks(st);
@@ -2884,7 +2935,56 @@ class LearnMachine {
    *
    * @returns {Promise<string>} base64 PNG；失败返回空串
    */
+  /**
+   * ★★ D-131（issue #2 复测第 5 节）：截图前先给 frame 上下文一次重试机会。
+   *
+   * 【为什么】
+   *   xlx924 真机 37 次截图失败，报错全是同一句：
+   *     题目截图失败，退回文本作答 {"err":"frame 执行上下文未就绪: 4C3856AE..."}
+   *   但 hasImage 不是全 false（26 false / 6 true）—— 同一个 block 有时截得到、
+   *   有时拿不到。说明是**拿到的瞬间上下文还没重建好**（页面在 iframe 之间跳），
+   *   不是没开视觉、也不是截不了图。
+   *   而超星题干是 font-cxsecret 加密字体渲染的，DOM 里是密文 —— **截图才是明文**，
+   *   退回文本等于把这道题交给一个看不懂题面的模型，正确率明显下降。
+   *
+   * 【为什么不能无限重试】
+   *   一道题一次截图，本来就排在 2–5s 的思考延迟之后；重试只做**一次**、
+   *   且只在「帧还在、只是上下文没到」时做。帧真没了（页面跳走）就立刻放弃，
+   *   并把「帧不存在」明确打出来 —— 那种情况要重新探针找 frame，不是这里能解决的。
+   */
   async captureQuizBlock(frameId, blockIndex) {
+    const STALE = 'frame 执行上下文未就绪';
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await this._captureQuizBlockOnce(frameId, blockIndex);
+      } catch (e) {
+        lastErr = e;
+        const msg = String((e && e.message) || e);
+        if (msg.indexOf(STALE) < 0) throw e;      /* 不是上下文问题 → 原样抛，不掩盖 */
+        if (attempt === 2) break;
+        /* 重试前先问一句：这一帧现在还在不在？ */
+        let alive = null;
+        try {
+          const frames = await this.adapter.getFrameDocuments();
+          alive = (frames || []).some((f) => f && f.frameId === frameId);
+        } catch (_) { alive = null; }
+        if (alive === false) {
+          logger.warn('QUIZ', '截图 frame 已不存在（页面在 iframe 之间跳了），重试无意义', {
+            block: blockIndex, frameId: String(frameId).slice(0, 16),
+          });
+          break;
+        }
+        logger.info('QUIZ', '截图 frame 上下文未就绪，等待后重试一次', {
+          block: blockIndex, frameId: String(frameId).slice(0, 16), alive,
+        });
+        await sleep(700);   /* 等 Runtime.executionContextCreated 事件重建映射 */
+      }
+    }
+    throw lastErr;
+  }
+
+  async _captureQuizBlockOnce(frameId, blockIndex) {
     const adapter = this.adapter;
     if (!adapter || typeof adapter.getFrameChain !== 'function') return '';
 

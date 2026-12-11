@@ -1,11 +1,77 @@
 # Changelog
 
+## [0.4.2] — 2026-12-11（issue #2 复测：AI 通道在 DSH 0.2.1 上 100% 失败）
+
+复测方在 DSH **0.2.1-rc.5** 上跑 0.4.1：整轮 0 完成，32 次 AI 调用 32 次
+`AI_TRANSPORT_ERROR`，耗时恒定 ~2.45s，而日志里 `model:""` 让人误判成空配置问题。
+
+根因是 `askViaSession` 直接调 `sc.wait(...)`，而 `wait` 是 **DSH 0.2.2 才加的**
+sessionController 方法 —— 0.2.1-rc.5 上是裸 TypeError，被 catch 包成 503，引擎
+记成 `AI_TRANSPORT_ERROR`。`/ai-selftest` 在同一处崩溃，佐证了这一点。
+
+### D-131：AI 通道能力探测 + follow 回退
+
+- `askViaSession` 先探测能力：有 `wait` 走原路（0.2.2+ 行为完全不变）；
+  无 `wait` 退到 `prompt` + `follow`；两者都无才抛 `SESSION_API_UNSUPPORTED`，
+  错误信息里列出**实际可用/缺失的方法**，不再是裸 TypeError。
+- `follow` 回退按 0.2.2-rc.5 源码语义实现：opening 快照 + 增量帧，records 形状
+  `{type:'event', event}` 与 `extractAssistantText` 一致，复用同一套提取。
+  `maxMessages` 默认 50 盖不住答题会话的累积消息，放宽到 400。
+- 两条实测踩坑（都写进了注释）：`await iter.return()` 在生成器挂起时**永不 settle**，
+  事件循环被清空 → 进程静默 exit 0；收束定时器既不能 `unref`（承重），也必须在
+  提前退出时清掉（否则把事件循环吊住 120s）。
+- `llmErrCode` 不再把能力/运行时错误塌缩成 `LLM_ERROR`，`SESSION_API_UNSUPPORTED`
+  与 `SESSION_FOLLOW_FAILED` 原样透出。
+
+### 可行动的错误信息
+
+- 引擎 `decide()` / `decideBatch()` 带出上游 `error`（截断 300）与 `upstreamCode`，
+  不再吞掉 503 的 body。顺带解释了那个「恒定 2.45s」：`maxRetries:2` 的 3 次尝试
+  + 退避（800+1600ms），路由本身 15ms。
+- `resolveRoute` 记录探测过程，`/ask` 的 `LLM_UNAVAILABLE` 现在会说明是
+  「没有 listProviders 方法 / 返回空列表 / 抛错」中的哪一种。
+
+### D-085 与 D-120 互相抵消（7 节视频一帧没播）
+
+复测现场：D-085 判「页内绿标与目录矛盾 → 继续播」，6 秒后 D-120 判「只剩测验 →
+先去做测验」并抢走播放，本节以 `played:false` 结算。两条守卫用的是**不同口径**
+（`_sectionPendingVideos` 看页内 `finished`，D-085 看目录 + 进度），谁后执行谁赢。
+
+**先试过削弱 D-085，已撤销**：按「未完成的非媒体任务点数 ≥ 目录 unfinish 就不否决」
+改了一版，全量测试当场撞红 `d085-green-veto` 5 项 —— D-085 的真机事故原型
+（video 绿 + document 未完成 + unfinish=1 + 进度 3.4%）与该现场**数据形状完全一样**，
+这条规则分不开「账记在测验上」和「账记在视频上」，只会撤掉一次真机事故换来的保护。
+撤销过程留档在 `judge.js`，并加 `d131-green-veto.test.cjs` 作反向守卫。
+
+**改为 D-120 让位**：媒体被 D-085 否决时，`_chapterQuizStep` 让位，先把视频播掉。
+收敛性：否决只在进度 < `greenVetoMinProgress`（默认 30%）时成立，越线后自动恢复
+—— 代价只是「宁可多播一次」。这版**不是判定哪条守卫对**。
+
+### 其它
+
+- 截图 `frame 执行上下文未就绪` 时重试一次（先确认帧是否还在，等 700ms 让
+  `Runtime.executionContextCreated` 重建映射）；帧真没了则明确打日志放弃。
+  **未做**：frameId 真正失效时重新探针找 frame。
+- CDP 通道故障与「页面不认识」分开：`isCdpTransportError()` 单独计数（不进
+  `machine.failures`）、先 `attachTarget` 重连一次、到上限报 `CDP_TIMEOUT` 而非
+  `UNRECOGNIZED_PAGE`，诊断里明确写「这是通道故障，不是页面不认识」。
+- `[SUMMARY]` 补 `quizzesSaved` / `quizzesSkippedAi`。
+- 新增 4 个测试文件（`d131-follow-fallback` / `d131-green-veto` / `d131-quiz-yield`
+  / `d131-cdp-classify`），CI 声明的测试文件数 92 → 96。
+
+### 未验证（诚实留档）
+
+- **follow 回退未在 0.2.1-rc.5 真机实测**：本机是 0.2.2-rc.5（有 `wait`）。用假
+  `follow` 做了表驱动测试、覆盖四种帧形状，但真机行为需复测确认。
+- 本机超星账号已无剩余课程，无法真机验证。
+- `askAIBatch` 批量降级路径本轮仍走不到（AI 通道修好之前）。
+
 ## [0.4.1] — 2026-12-09（AI 答题链路：真机校准 + issue #2 收口）
 
 主线是 issue #2「章节测验（AI 答题）结构性不可达」的收口与真机校准。三条根因
 （并集出口绕过 `greenEarly`、并集不看测验、测验处理只留 `playedEnough` 一个入口）
 在 D-120 已修，这一版补齐的是**守卫、观测与证据**：真机上把 11.3 的形状采回来，
-固化成回放场景；并修掉 `chapterQuiz` 打开后会立刻撞上的两道 AGI 通道问题。
+固化成回放场景；并修掉 `chapterQuiz` 打开后会立刻撞上的两处 AI 通道问题。
 
 ### D-126 / D-129 / D-130：离线回放 + 真机校准 + AI 通道判定统一
 
@@ -525,7 +591,7 @@ C5 查的是「清单里的路径有没有偷偷回到仓库」，从没查反�
 - README 引不存在的截图（破图）、CI 注释写 38 个测试而实际 81 个 → 新增文档真实度门禁。
 
 **5. 清垃圾，并且挡住下一次（D-108）**
-- 隔离 9 项 / 151 个文件 / 2.13 MB 到 `E:\07_Archives\_待删除_20261204\`（附 MANIFEST，可还原）：
+- 隔离 9 项 / 151 个文件 / 2.13 MB 到 `E:\80_Archives\_待删除_20261204\`（附 MANIFEST，可还原）：
   诊断快照 1.3MB、拆分迁移源 413KB、登录二维码截图、一次性探针、团队运行时状态、过期交接。
 - **真问题不是"文件多"**：`release.cjs` 的脏检查里有一句"未跟踪的 `.agent-teams/` 与 `HANDOFF-*` 不算脏"，
   唯一的出口检查主动对垃圾闭眼 → 它可以无限期堆积（实测数周 40KB）。
@@ -710,7 +776,7 @@ fail-closed 本身**没有被废掉**：未采集的卡、`failed` 卡仍然不�
 `session-keep.test.cjs` 没设 `CX_STATE_DIR`，每次跑往**生产** `engine/.state/diagnostics`
 写 2 个 `video_not_confirmed.json`。已加隔离（写临时目录 + 跑完清理）。
 累积的 **309 个（411KB）** 诊断文件已按红线**移到归档**
-`E:\07_Archives\_待删除_cx-state-诊断快照累积_20261129`，未直接删除。
+`E:\80_Archives\_待删除_cx-state-诊断快照累积_20261129`，未直接删除。
 
 ### 验证
 
@@ -1369,7 +1435,7 @@ node engine/chaoxing-autolearn.js --replay=REPRO1.xxx
 - 本地实测：**38 个测试文件 / 0 失败 / 358s**。
 - 本线后续计划（未做）：发版一条命令（`scripts/release.cjs`）、题库/AI provider 注册表化、
   瘦身 `chaoxing-autolearn.v1.js`（413KB）、docs 索引页。详见
-  `E:\01_Projects\_refs\_REPORT-dsh-cx-learn-vs-refs.md`。
+  `E:\20_Projects\_refs\_REPORT-dsh-cx-learn-vs-refs.md`。
 
 ## [0.2.8] — 2026-11-23
 

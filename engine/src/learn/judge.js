@@ -156,6 +156,24 @@ function pageGreenVetoed(o) {
      读不到时若改判「不否决」，D-085 那个「22 节全跳过、0 错误」的事故就会复现。 */
   if (o.mediaVetoedByLabel === false) return null;
 
+  /* ★★ D-131（2026-12-11，issue #2 第 7 节）：**曾经试过、已撤销的方案，留档备查。**
+     当时的想法：label 读不到时，用清单里结构化的 `kind` + `finished` 再问一次
+     —— 「未完成的非媒体任务点数 ≥ 目录 unfinish」就认为媒体被冤枉、不否决。
+     动机是 xlx924 那 7 节 D-085 与 D-120 互相抵消、视频一帧没播。
+
+     **为什么撤销**（全量测试当场撞红 `engine/d085-green-veto.test.cjs` 5 项）：
+     该测试钉的正是 D-085 的**真机事故原型** ——
+       tasks=[video finished:true, document finished:false], unfinish=1, 进度 3.4%
+     它与 xlx924 现场的数据形状**完全一样**：一个非媒体任务未完成 + unfinish=1 +
+     视频页内绿 + 进度低。也就是说这条规则分不开「账记在测验上」和「账记在视频上」，
+     只会把 D-085 用一次真机事故换来的保护整个撤掉。
+
+     而 xlx924 自己对「unfinish=1 指的是测验」的说法是「我**倾向认为**」—— 那是推断，
+     不是证据。**不能用一个推断去换掉一个有真机证据的保护。**
+
+     真正该修的是**死锁**（两条守卫互相抵消、视频一帧没播），而不是削弱 D-085：
+     见 machine.js 里 D-120 让位的处理。 */
+
   const v = o.video || null;
   if (!v || v.found !== true) return null;                /* 读不到播放器 → 无能力反证 */
   if (v.ended === true) return null;                      /* 真播完了 → 绿标可信 */

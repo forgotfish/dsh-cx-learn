@@ -24,6 +24,25 @@ try {
 } catch (_) { /* 非 Node 环境忽略 */ }
 
 /**
+ * ★★ D-131：这个异常是「CDP 通道坏了」还是「页面不认识」？
+ *
+ * 两者的处置完全不同，混在一起会把人带偏：
+ *   · 通道坏（超时/断连）→ 该重连、该报 CDP_TIMEOUT，**不该去改选择器**；
+ *   · 页面不认识（改版/跳到别的页）→ 该看 DOM，该报 UNRECOGNIZED_PAGE。
+ * issue #2 收尾就是通道坏（Page.getFrameTree 每次卡 36 秒）被报成 UNRECOGNIZED_PAGE。
+ *
+ * 匹配面刻意收紧：只认传输层特征词，不碰任何业务/选择器报错。
+ *
+ * @param {string} msg 异常 message
+ * @returns {boolean}
+ */
+function isCdpTransportError(msg) {
+  const s = String(msg || '');
+  if (!s) return false;
+  return /CDP 调用超时|WebSocket|连接已关闭|连接被关闭|连接中断|Connection (?:closed|reset|refused)|Target (?:closed|detached|crashed)|Session (?:closed|detached)|EPIPE|ECONNRESET|ECONNREFUSED|socket hang up|浏览器已断开/i.test(s);
+}
+
+/**
  * 入口函数（后台任务 / 模块调用 / MCP 工具共用）。
  * @param {object} [overrides]  覆盖 CONFIG 的部分字段（深合并），如
  *                              { mode, maxSections, course:{url}, humanize:{...} }
@@ -346,15 +365,54 @@ async function run(overrides, options) {
     /* ★ D-056：多视频节「已起播、等平台记账」是有意等待，不能被当成无进展误杀；
        但也要有上限，防止服务端永不记账时无限空等。 */
     let consecutiveWaitConfirm = 0;
+    /* ★★ D-131（issue #2 复测收尾）：CDP 通道故障单独计数，不混进「页面无法识别」。
+       真机现场（xlx924，04:43:34 切到 7.3 之后）：
+         04:44:28 tick 异常，计入连续失败 1/3 {"err":"CDP 调用超时: Page.getFrameTree"}
+         04:45:14 tick 异常，计入连续失败 2/3
+         04:46:00 tick 异常，计入连续失败 3/3
+         04:46:00 FATAL: UNRECOGNIZED_PAGE
+       诊断里 topUrl 是对的、tocFound:true、frames 都在 —— **页面没坏，坏的是通道**。
+       报成 UNRECOGNIZED_PAGE 会把人引向「换选择器 / 页面改版」这个完全错误的方向。 */
+    let consecutiveCdpFailures = 0;
     while (!machine.stopReason) {
       if (Date.now() - started > cfg.safety.maxRuntimeMs) { machine.stop('max_runtime_exceeded'); break; }
       await humanize.maybeLongPause();
       let step;
       try {
         step = await machine.tick();
+        consecutiveCdpFailures = 0;   /* 这一拍通了，通道计数归零 */
       } catch (e) {
+        const errMsg = String((e && e.message) || e);
+        if (isCdpTransportError(errMsg)) {
+          consecutiveCdpFailures += 1;
+          const limit = Number(cfg.safety.maxConsecutiveFailures) || 3;
+          logger.warn('LOOP', 'CDP 通道异常（不是页面不认识），' + consecutiveCdpFailures + '/' + limit, { err: errMsg.slice(0, 200) });
+          if (consecutiveCdpFailures >= limit) {
+            machine.fatalStop('CDP_TIMEOUT',
+              'CDP 通道连续 ' + consecutiveCdpFailures + ' 次超时/断连 —— 页面本身没坏，是通道断了（重连也救不回来）');
+            break;
+          }
+          /* 报告建议：先重连一次，别直接计进连续失败。best-effort，失败也不抛。 */
+          let reconnected = false;
+          try {
+            const ad = machine.adapter;
+            const tid = ad && typeof ad.getTargetId === 'function' ? ad.getTargetId() : null;
+            if (tid && typeof ad.attachTarget === 'function') {
+              await ad.attachTarget(tid);
+              reconnected = true;
+            }
+          } catch (re) {
+            logger.warn('LOOP', 'CDP 重连失败', { err: String((re && re.message) || re).slice(0, 200) });
+          }
+          logger.info('LOOP', 'CDP 重连' + (reconnected ? '成功' : '未执行') + '，本拍不计入连续失败，下一拍重试', {
+            consecutiveCdpFailures, reconnected,
+          });
+          /* ★ 不落进下面的「无进展 / 连续失败」分支 —— 那会把通道问题再洗成 UNRECOGNIZED_PAGE。 */
+          await humanize.pollDelay();
+          continue;
+        }
         machine.failures += 1;
-        logger.error('LOOP', 'tick 异常，计入连续失败 ' + machine.failures + '/' + cfg.safety.maxConsecutiveFailures, { err: String((e && e.message) || e).slice(0, 200) });
+        logger.error('LOOP', 'tick 异常，计入连续失败 ' + machine.failures + '/' + cfg.safety.maxConsecutiveFailures, { err: errMsg.slice(0, 200) });
         step = { progress: false, outcome: 'TICK_EXCEPTION' };
       }
       if (machine.stopReason) break;
@@ -491,6 +549,12 @@ async function run(overrides, options) {
     result.sectionsSkipped = machine.counters.sectionsSkipped;
     result.quizzesAnswered = machine.counters.quizzesAnswered;
     result.dialogsDismissed = machine.counters.dialogsDismissed;
+    /* ★ D-131（issue #2 复测第 2 条）：把 quizzesSaved / quizzesSkippedAi 也带到最外层。
+       复测者只能看到 `[SUMMARY] 运行结束` 这一行，而 `chapterQuiz:"save"` 模式下
+       「草稿存没存成」恰恰是他最关心的结果 —— 却只存在于 state.json 的 counters 里，
+       收尾行没有。0.4.1 那轮他看到 quizzesSaved 缺失，只能靠 quizzesSkippedAi 反推。 */
+    result.quizzesSaved = machine.counters.quizzesSaved || 0;
+    result.quizzesSkippedAi = machine.counters.quizzesSkippedAi || 0;
     /* ★ D-083：独立测验小节「本来能答但红线挡了」的计数，单独上报，别混进 skipped 里看不出来。 */
     result.skippedQuizUnsupported = machine.counters.skippedQuizUnsupported || 0;
     /* ★ D-086（B）：语义化结论必须一路带到最外层。
@@ -511,6 +575,8 @@ async function run(overrides, options) {
     ok: result.ok, stopReason: result.stopReason,
     sectionsCompleted: result.sectionsCompleted, sectionsSkipped: result.sectionsSkipped,
     quizzesAnswered: result.quizzesAnswered, dialogsDismissed: result.dialogsDismissed,
+    /* D-131：save 模式下「草稿存没存成」必须能在收尾行直接看到 */
+    quizzesSaved: result.quizzesSaved, quizzesSkippedAi: result.quizzesSkippedAi,
     skippedQuizUnsupported: result.skippedQuizUnsupported || 0,
     /* ★ D-086：把语义分桶打到收尾行 —— 这是用户唯一一定会看的一行 */
     summary: result.summary || undefined,
@@ -528,5 +594,7 @@ module.exports = {
      改用 getter 才是「活的」：谁读，就读当时的机器。
      用途举例：宿主进程收到停止请求时，要能拿到当前正在跑的那台机器。 */
   get activeMachine() { return activeMachine; },
+  /* D-131：导出供表驱动测试钉住「通道坏 vs 页面不认识」的分类边界 */
+  isCdpTransportError,
   run
 };
