@@ -6180,7 +6180,11 @@ class LearnMachine {
 installSectionStateProxies(LearnMachine);
 module.exports = {
   NORMAL_STOP,
-  LearnMachine
+  LearnMachine,
+  /* ★ D-132：导出供 topup.js（补时长/补次数）换节时重置本节状态。
+     纯追加 —— 现有消费方不受影响。原先只有 advanceSection 能拿到它，
+     导致独立模式无法干净换节，只能复用带记账副作用的 advanceSection。 */
+  createSectionState,
 };
 
 

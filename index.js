@@ -1699,6 +1699,51 @@ function start(args = {}) {
 }
 
 /**
+ * ★ D-132：补时长 / 补次数 —— 两个独立模式，与 start() 完全平行、互不影响。
+ *
+ * 引擎侧是 chaoxing-autolearn.js 的早分发分支（--add-duration / --add-count），
+ * 跑完自己 process.exit，永不进入 run()，所以不会碰到现有看课流程。
+ *
+ * 增量口径：不读平台当前值，我们自己数「播了多久 / 访问了几次」。
+ * 目标值由用户在界面上填，不从课程页读。
+ *
+ * @param {{kind?:'duration'|'count', target?:number, courseUrl?:string, dwellMs?:number}} args
+ */
+function startTopup(args = {}) {
+  if (running()) return { ok: false, error: '已经有一轮在跑了，先停止' }
+  if (loginChild && loginChild.exitCode === null) return { ok: false, error: '登录进行中，请先等登录完成或停止登录' }
+
+  const kind = args.kind === 'count' ? 'count' : 'duration';
+  const target = Number(args.target);
+  if (!Number.isFinite(target) || target <= 0) {
+    return { ok: false, error: (kind === 'duration' ? '补时长' : '补次数') + '目标必须是正数' };
+  }
+
+  const cfg = getCfg();
+  const url = String(args.courseUrl || cfg.courseUrl || '').trim();
+  if (!url) return { ok: false, error: '还没填课程地址（学习通 studentstudy 页 URL）' };
+  if (!existsSync(ENGINE)) return { ok: false, error: '引擎文件缺失：engine/chaoxing-autolearn.js' };
+
+  const argv = [
+    kind === 'duration' ? '--add-duration=' + target : '--add-count=' + target,
+    '--course-url=' + url,
+  ];
+  const dwellMs = Number(args.dwellMs);
+  if (Number.isFinite(dwellMs) && dwellMs > 0) argv.push('--dwell-ms=' + Math.round(dwellMs));
+
+  touchSession();
+  try {
+    const c = spawnEngine(argv);
+    writeJson(STATE_FILE, { startedAt: Date.now(), mode: 'topup-' + kind, topupTarget: target, url, pid: c.pid });
+    nowLog('topup pid=' + c.pid + ' kind=' + kind + ' target=' + target);
+    resetQaSession();
+    return { ok: true, pid: c.pid, kind, target };
+  } catch (e) {
+    return { ok: false, error: '启动失败：' + (e?.message ?? e) };
+  }
+}
+
+/**
  * 启动前的登录态预检（每次「开始看课」都会调）。
  * 单独跑一次引擎 --check-login：只访问个人空间判断是否已登录，不开二维码。
  * 返回 { ready:true } 表示可以开跑；{ ready:false, needLogin:true } 表示要先扫码。
@@ -2617,6 +2662,32 @@ export function apply(ctx, config) {
           return sendJson(res, 200, start(body))
         }
         if (path === '/stop' && req.method === 'POST') return sendJson(res, 200, stop())
+        /* ★ D-132：补时长 / 补次数。与 /start-precheck 同样先做登录态预检 ——
+           这两个模式也要真浏览器真播放，登录态没了同样跑不起来。 */
+        if (path === '/topup-start' && req.method === 'POST') {
+          if (running()) return sendJson(res, 200, { ok: false, error: '已经有一轮在跑了，先停止' })
+          let ls = null
+          try { ls = await loginState() } catch { ls = null }
+          if (ls && (ls.state === 'idle' || ls.state === 'timeout')) {
+            return sendJson(res, 200, {
+              ok: false,
+              needLogin: true,
+              loginState: ls.state,
+              error: '当前没有有效登录态（' + (ls.hint || ls.state) + '）—— 请先到「登录」标签扫码',
+            })
+          }
+          const pre = await precheckLogin()
+          if (!pre.ready) {
+            return sendJson(res, 200, {
+              ok: false,
+              needLogin: true,
+              loginState: ls && ls.state,
+              error: (pre.error || '登录态已失效') + ' —— 请先点「开始登录」扫码',
+              url: pre.url,
+            })
+          }
+          return sendJson(res, 200, startTopup(body))
+        }
         /* ★ 2026-10-30：只清「本插件自己的」内核，用于 UI 上的「重启内核」。
            安全边界沿用 killStrayBrowser()：只按 tmpdir()/cx-learn-ephemeral 与
            STATE/browser-profile 两个 profile 标记匹配，绝不按进程名模糊杀，

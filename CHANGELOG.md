@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.5.0] — 2026-12-18（D-132：补时长 / 补次数 —— 两个独立模式）
+
+新增「补时长」「补次数」两个独立模式，**不进 `run()`**（`chaoxing-autolearn.js` 早分发
+`--add-duration=<分钟>` / `--add-count=<次数>`，跑完 `process.exit`），与现有看课流程互不影响。
+UI 在「开始」标签新增一张卡片；端点 `POST /api/cx-learn/topup-start`（先过登录态预检）。
+
+### 平台怎么计时（三个独立实现互相印证 + 真机四轮验证）
+
+- 阅读时长不是墙钟：**页面每 30 秒一次 `ac_mark` 签名心跳**（`MD5(按 key 升序拼值 + 盐)`），
+  心跳里 `h` 是**阅读高度**（满分 `页数×100`，按时间线性推进、满后抖动），
+  `ext._from_ = courseId_clazzId_uid_enc`。纯停在页面不涨。
+- 真机数字（制造自动化技术-研究生 `254618566`，8 节全是课件、无视频）：
+
+  | 哪天 | 做了什么 | 「阅读」 | 增量 |
+  |---|---|---|---|
+  | 12-14 | 四轮混合（点课件 / 滚 / 心跳） | 3.4 → 19.5 | +16.1 |
+  | 12-15 | **纯停留 60 分钟**（什么都不做） | 19.5 → 23.2 | **+3.7** |
+  | 12-16 | 心跳 60 分钟（`h` 线性 + `fromToken`） | 23.2 → 95.3 | **+72.1** |
+  | 12-17 | 心跳 205 分钟 | 95.3 → 300.0 | **+204.7** |
+
+- 补次数：真实访问章节页，页面自己的 JS 触发 `studentstudyAjax` → 响应里的 `setlog` 脚本，每次 +1。
+- 探针 `scripts/probe-read-minutes.cjs`：`mooc-ans/api/work?type=read` 页面读平台「阅读总时长」
+  （**次日更新**——当日验不出来，只能次日看）。
+
+### 实现（`engine/src/learn/topup.js`）
+
+- `addDuration`：视频优先（强制 1x）→ 无视频走文档路径（`dwellOnDocs`：真鼠标点开课件、
+  阅读器渲染校验 + 截图取证、签名心跳 s=1/2/0、`h` 按秒线性推进）。
+- `addCount`：逐节打开，够次数就停。
+- `dwellPure`（`--dwell-minutes`）：对照实验用的「纯停留」，只挂着什么都不做。
+- `machine.js` 导出 `createSectionState`（纯追加）；`fromToken` 从当前页 URL 解析
+  `courseId` / `clazzid` / `enc`。
+- 测试：`engine/topup.test.cjs`、`scripts/ui-topup.test.cjs`；CI 全量 **98** 个测试文件。
+
 ## [0.4.2] — 2026-12-11（issue #2 复测：AI 通道在 DSH 0.2.1 上 100% 失败）
 
 复测方在 DSH **0.2.1-rc.5** 上跑 0.4.1：整轮 0 完成，32 次 AI 调用 32 次

@@ -56,6 +56,8 @@ const { createCdpAdapter } = require('./src/browser/cdp.js');
 const { SELECTORS, PAGE_PROBE_SRC, installProbeExpression } = require('./src/learn/selectors.js');
 const { LearnMachine } = require('./src/learn/machine.js');
 const { run } = require('./src/learn/run.js');
+/* ★ D-132：补时长 / 补次数 —— 两个独立模式，只在早分发分支里用，不进 run()。 */
+const { addDuration, addCount, dwellPure } = require('./src/learn/topup.js');
 const {
   runLogin, checkLoginState, EPHEMERAL_DIR, ensureEphemeralProfile, cleanupEphemeralProfile,
   shutdownBrowser
@@ -119,6 +121,66 @@ if (require.main === module) {
     checkLoginState()
       .then((r) => { console.log(JSON.stringify(r)); process.exit(r.ok && r.loggedIn ? 0 : 3); })
       .catch((e) => { console.error('FATAL:', e && e.stack || e); process.exit(1); });
+  } else if (args['add-duration'] !== undefined || args['add-count'] !== undefined
+      || args['dwell-minutes'] !== undefined) {
+    /* ★★ D-132：补时长 / 补次数 / 纯停留 —— 独立模式。
+       早分发分支：跑完 process.exit，**永不进入 run()**，因此与现有
+       current_chapter / continue_chapters 流程物理隔离，互不影响。
+       增量口径（不读平台）：--add-duration=<分钟> / --add-count=<次数>。
+       --dwell-minutes=<分钟> 是 2026-12-15 的对照实验：什么都不做只挂着。 */
+    (async () => {
+      const isDwell = args['dwell-minutes'] !== undefined;
+      const isDuration = !isDwell && args['add-duration'] !== undefined;
+      const raw = isDwell ? args['dwell-minutes'] : (isDuration ? args['add-duration'] : args['add-count']);
+      const target = Number(raw);
+      if (!Number.isFinite(target) || target <= 0) {
+        console.error('✗ 目标必须是正数（' + ((isDwell || isDuration) ? '分钟' : '次数') + '）：' + JSON.stringify(raw));
+        process.exit(2);
+      }
+      const cfg = mergeConfig(CONFIG, {
+        course: { url: String(args['course-url'] || process.env.CX_COURSE_URL || '') },
+      });
+      /* ★ 2026-12-14 真机踩坑：这两行原本只有 run.js 有（L57/L59），topup 分支漏了 →
+         humanize._cfg 是 null → 第一次 clickFound 就
+         「Cannot read properties of null (reading 'clickDelayMs')」。
+         初始化失败的表现是**跑进循环才炸**，不是启动就炸，所以必须在这里补。 */
+      logger.configure(cfg.log);
+      humanize.configure(cfg.humanize);
+      const adapter = createCdpAdapter(cfg);
+      /* 同 run.js：登记给退出守卫，SIGTERM 时才收得掉浏览器 */
+      try {
+        const guard = require('./src/browser/exit-guard.js');
+        if (guard && typeof guard.setActiveAdapter === 'function') guard.setActiveAdapter(adapter);
+      } catch (_) { /* 守卫不可用不影响主流程 */ }
+      let code = 1;
+      try {
+        await adapter.ensureBrowser();
+        if (cfg.course.url) {
+          console.log('[topup] navigate -> ' + String(cfg.course.url).slice(0, 140));
+          await adapter.navigate(cfg.course.url);
+        } else {
+          console.log('[topup] 未提供 --course-url，沿用浏览器当前页面');
+        }
+        const opts = { maxRuntimeMs: Number(args['max-runtime-ms']) > 0 ? Number(args['max-runtime-ms']) : undefined };
+        if (args['dwell-ms'] !== undefined) opts.dwellMs = Number(args['dwell-ms']);
+        const summary = isDwell
+          ? await dwellPure(adapter, cfg, Object.assign({ targetMinutes: target }, opts))
+          : isDuration
+            ? await addDuration(adapter, cfg, Object.assign({ targetMinutes: target }, opts))
+            : await addCount(adapter, cfg, Object.assign({ targetCount: target }, opts));
+        console.log(JSON.stringify(summary, null, 2));
+        code = summary && summary.reached ? 0 : 4;
+      } catch (e) {
+        if (e && e.name === 'TopupFatal') {
+          console.error('✗ ' + e.code + ': ' + e.message);
+          code = 3;
+        } else {
+          console.error('FATAL: ' + String((e && e.stack) || e).slice(0, 800));
+        }
+      }
+      try { await adapter.shutdown(); } catch (_) { /* ignore */ }
+      process.exit(code);
+    })();
   } else if (args['probe']) {
     /* ★ 只读结构识别：扫描课程页结构（含跨域 iframe 穿透），
        不播放、不点击、不答题、不提交。主人 2026-10-27 要求先定框架再试播放。 */

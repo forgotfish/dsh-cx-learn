@@ -124,6 +124,10 @@ window.__ModuleLoader__.load({
       const [logOpen, setLogOpen] = React.useState(false)          // 29
       // 播放倍速（D-066）：引擎 video.playbackRate，默认 1（不改页面）。高倍速有风险，由主人自己开。
       const [videoRate, setVideoRate] = React.useState(1)          // 30
+      // D-132：补时长 / 补次数。两个独立模式，增量口径（不读平台，目标值自己填）。
+      // 0 = 不启用；>0 才允许点对应的按钮。
+      const [topupDuration, setTopupDuration] = React.useState(0)  // 31
+      const [topupCount, setTopupCount] = React.useState(0)        // 32
 
       const refresh = React.useCallback(async () => {
         try {
@@ -205,6 +209,34 @@ window.__ModuleLoader__.load({
           } else {
             setNeedLogin(false)
             setMsg({ kind: 'ok', text: '登录态有效，已启动（pid ' + r.pid + '）' })
+          }
+          await refresh()
+        } catch (e) {
+          setMsg({ kind: 'err', text: '启动失败：' + e.message })
+        } finally { setBusy('') }
+      }
+
+      /* D-132：补时长 / 补次数。走独立端点 /topup-start，
+         引擎侧是早分发分支，不进 run()，不影响现有看课流程。
+         先存配置（拿课程地址），再起任务；和 doStart 一样先过登录态预检。 */
+      const doTopup = async (kind, target) => {
+        const n = Number(target)
+        if (!Number.isFinite(n) || n <= 0) {
+          setMsg({ kind: 'err', text: (kind === 'duration' ? '补时长' : '补次数') + '目标必须是正数' })
+          return
+        }
+        setBusy('topup')
+        try {
+          await jpost('/config', cfgBody())
+          setDirty(false)
+          setMsg({ kind: 'ok', text: '正在校验登录态…' })
+          const r = await jpost('/topup-start', { kind, target: n })
+          if (!r.ok) {
+            setMsg({ kind: 'err', text: r.error || '启动失败' })
+            if (r.needLogin) setNeedLogin(true)
+          } else {
+            setNeedLogin(false)
+            setMsg({ kind: 'ok', text: (kind === 'duration' ? '补时长' : '补次数') + '已启动（pid ' + r.pid + '，目标 ' + n + (kind === 'duration' ? ' 分钟' : ' 次') + '）' })
           }
           await refresh()
         } catch (e) {
@@ -748,6 +780,50 @@ window.__ModuleLoader__.load({
             h('button', { 'data-cx-btn': '', 'data-danger': '', onClick: doStop, disabled: busy !== '' || !runningFlag }, '停止')),
           h('div', { 'data-cx-hint': '' },
             '运行日志写在 ' + (st?.home || '...') + '/run.log，插件会保留最近一次的输出。')),
+
+        /* D-132：补时长 / 补次数 —— 两个独立模式，不影响上面的「开始看课」。
+           增量口径：我们自己数「播了多久 / 访问了几次」，不读平台当前值。
+           补时长强制 1x（服务端按墙钟累计，倍速会砍掉一半）。 */
+        h('div', { 'data-cx-card': '', 'data-cx-topup': '', 'data-cx-tab-of': '开始' },
+          h('div', { 'data-cx-h': '' }, '补时长 / 补次数'),
+          h('div', { 'data-cx-hint': '' },
+            '课程另有「学习时长 / 学习次数」要求时用。真实播放、真实访问，记账由页面自己完成；'
+            + '目标值是增量（再播多少 / 再刷多少），不读平台当前值。'),
+
+          h('div', { 'data-cx-row': '' },
+            h('span', { 'data-cx-label': '', style: { width: 64 } }, '补时长'),
+            h('input', {
+              type: 'number', min: 0, step: 1, 'data-cx-in': '', 'data-cx-topup-duration': '',
+              value: topupDuration || '',
+              placeholder: '分钟',
+              onChange: (e) => setTopupDuration(Number(e.target.value) || 0),
+              style: { width: 90 },
+            }),
+            h('button', {
+              'data-cx-btn': '', 'data-cx-topup-duration-btn': '',
+              onClick: () => doTopup('duration', topupDuration),
+              disabled: busy !== '' || runningFlag || !url.trim() || !(topupDuration > 0),
+            }, '补时长'),
+            h('span', { 'data-cx-hint': '', 'data-cx-grow': '' }, '真实重播，强制 1x')),
+
+          h('div', { 'data-cx-row': '' },
+            h('span', { 'data-cx-label': '', style: { width: 64 } }, '补次数'),
+            h('input', {
+              type: 'number', min: 0, step: 1, 'data-cx-in': '', 'data-cx-topup-count': '',
+              value: topupCount || '',
+              placeholder: '次数',
+              onChange: (e) => setTopupCount(Number(e.target.value) || 0),
+              style: { width: 90 },
+            }),
+            h('button', {
+              'data-cx-btn': '', 'data-cx-topup-count-btn': '',
+              onClick: () => doTopup('count', topupCount),
+              disabled: busy !== '' || runningFlag || !url.trim() || !(topupCount > 0),
+            }, '补次数'),
+            h('span', { 'data-cx-hint': '', 'data-cx-grow': '' }, '真实打开章节页，每节 +1')),
+
+          h('div', { 'data-cx-hint': '' },
+            '建议先用小目标试（2 分钟 / 3 次），确认平台那边数字真的在动再放大。')),
 
         // 答题：一个问题「要不要用 AI 答」+ 一个问题「答完保留还是提交」，技术项收进「高级」。
         h('div', { 'data-cx-card': '', 'data-cx-ai': '', 'data-cx-tab-of': '答题' },

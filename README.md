@@ -83,6 +83,7 @@
 | 设置页 5 个标签 | 内核 → 登录 → 选课 → 答题 → 开始，胶囊标签带状态圆点 |
 | 章节测验四档 | `skip` / `none`（只填不点） / `save`（只存草稿，默认） / `submit`（需显式开启） |
 | AI 作答（可选） | 模型跑在**可见的 DSH 会话窗口**里；只答章节测验，只回「选第几个」，点选仍由引擎做 |
+| 补时长 / 补次数 | 两个独立模式（`--add-duration=<分钟>` / `--add-count=<次数>`，不进 `run()`）；只做增量，目标值是「再补多少」；视频强制 1x，课件按平台签名心跳的阅读高度 `h` 推进；详见 D-132 |
 
 ## 安全边界（不可协商）
 
@@ -198,6 +199,7 @@ browsers/
 | POST | `/ask` | **预留**的 AI 答题契约，未启用时固定返回 `AI_ANSWER_DISABLED` |
 | POST | `/llm-ask` | **内部**端点（需 `x-cx-token`）：引擎把题目交给宿主，走会话窗口或直连模型 |
 | POST | `/start`、`/check-login`、`/start-precheck` | 启动 / 预检 / 预检后启动 |
+| POST | `/topup-start` | 补时长 / 补次数（`{kind:'duration'|'count', target, courseUrl?}`；先过登录态预检） |
 | POST | `/stop` | 停止当前任务（保留会话） |
 | POST | `/session/end` | 结束会话：关内核 + 销毁登录态 |
 | POST | `/browser/restart` | 只清本插件自己的内核进程 |
