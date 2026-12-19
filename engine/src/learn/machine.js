@@ -13,7 +13,7 @@ const { BUS, busEmit, sleep } = require('../core/base.js');
 const aiCore = require('../core/ai.js');
 const aiProviders = require('../core/ai-providers.js');
 const { humanize, logger } = require('../core/logging.js');
-const { emitQuestionEvent } = require('../core/questions.js');
+const { emitQuestionEvent, questionEventId } = require('../core/questions.js');
 const { installProbeExpression } = require('./selectors.js');
 const { decideTaskPoint, kindOf, TASK_KIND } = require('./taskpoints.js');
 const { isVideoTaskDone, sectionTaskDone, pendingSectionVideos, pickNextSection, pickStart, knowledgeIdOf, scopeTasksToSection } = require('./judge.js');
@@ -2173,21 +2173,33 @@ class LearnMachine {
     return null;
   }
 
-  /** 只读输出题目事件；此方法不截图、不调用模型、不点击页面。 */
+  /**
+   * 输出题目事件（只读：不调用模型、不点击页面）。
+   *
+   * ★ 2026-12-19：超星章节测验的题面是 font-cxsecret 加密字体渲染的，DOM 里是**密文**，
+   * 只有截图是明文。之前这里把密文写进 question_detected，「待处理题目」面板显示的
+   * 就是密文 —— 人没法核对。现在调用方可传 `meta.shots[i]`（第 i 个题块的 base64 截图），
+   * 这里把它存到 `<STATE>/question-shots/<eventId>.png` 并在事件里写 `shot` 文件名。
+   * 面板据此显示图片（= AI 看到的明文）。
+   */
   emitDetectedQuestions(q, meta) {
     if (!q || !q.present) return [];
     const blocks = q.blocks && q.blocks.length ? q.blocks : [{ question: q.question, options: q.options, kind: q.kind }];
+    const shots = (meta && Array.isArray(meta.shots)) ? meta.shots : [];
     const out = [];
-    for (const block of blocks) {
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const block = blocks[bi];
       const options = (block.options || []).map((o) => ({
         i: Number(o.i) || 0,
         letter: String(o.letter || ''),
         label: String(o.label || '').slice(0, 240),
       }));
+      const kind = String(meta && meta.kind || q.kind || 'unknown');
+      const question = String(block.question || q.question || '').slice(0, 1000);
       const event = {
-        kind: String(meta && meta.kind || q.kind || 'unknown'),
+        kind,
         source: String(meta && meta.source || 'page'),
-        question: String(block.question || q.question || '').slice(0, 1000),
+        question,
         options,
         frameId: String(q.frameId || ''),
         chapterTitle: String(this._currentTitle || '').slice(0, 160),
@@ -2195,6 +2207,23 @@ class LearnMachine {
         duration: meta && Number.isFinite(meta.duration) ? meta.duration : null,
         pageUrl: String(this._lastState && this._lastState.topUrl || '').slice(0, 300),
       };
+      /* 题面截图（明文）随事件落盘：事件 id 就是 questionEventId(kind, question, options)，
+         与 emitQuestionEvent 内部算法一致，文件名固定，重复检测会覆盖同一张。 */
+      const b64 = String(shots[bi] || '');
+      if (b64) {
+        try {
+          const qfile = process.env.CX_QUESTION_FILE || '';
+          if (qfile) {
+            const qid = questionEventId(kind, question, options);
+            const dir = path.join(path.dirname(qfile), 'question-shots');
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, qid + '.png'), Buffer.from(b64, 'base64'));
+            event.shot = qid + '.png';
+          }
+        } catch (e) {
+          logger.warn('QUIZ', '题目截图保存失败', { error: String((e && e.message) || e).slice(0, 160) });
+        }
+      }
       const id = emitQuestionEvent(event);
       if (id) out.push(id);
     }
@@ -2461,9 +2490,26 @@ class LearnMachine {
             return null;
           }
         }
+        /* ★ 2026-12-19：待处理题目要显示「明文」——超星章节测验的 DOM 是 font-cxsecret 密文，
+           只有截图是明文（也是 AI 看到的画面）。这里在发事件前逐题块截一张，
+           存盘（question-shots/<id>.png）后随事件带 shot 文件名，面板据此显示图片。 */
+        const shots = [];
+        if (isWorkPage && q.frameId && blocks.length) {
+          for (let bi = 0; bi < blocks.length; bi++) {
+            try {
+              shots.push((await this.captureQuizBlock(q.frameId, bi)) || '');
+            } catch (e) {
+              shots.push('');
+              logger.warn('QUIZ', '待处理题目截图失败（该题只留密文文本）', {
+                block: bi, err: String((e && e.message) || e).slice(0, 100),
+              });
+            }
+          }
+        }
         const eventIds = this.emitDetectedQuestions(q, {
           kind: q.kind || 'popup_quiz',
           source: q.kind === 'chapter_work' ? 'chapter_work' : 'popup',
+          shots,
         });
         /* ★★★ 2026-10-28 主人需求：遇到章节测验 → 不答题，**跳过并进入下一节继续看视频** ★★★
            原行为：stop('quiz_needs_human') 整个流程停下来等人。

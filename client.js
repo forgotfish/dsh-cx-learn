@@ -941,7 +941,17 @@ window.__ModuleLoader__.load({
                     questions.map((q) => h('div', { key: q.id, 'data-cx-row': '', style: { alignItems: 'flex-start' } },
                       h('div', { 'data-cx-grow': '' },
                         h('div', { 'data-cx-label': '' }, q.kind === 'video_embedded_quiz' ? '视频内随堂题' : q.kind === 'chapter_work' ? '章节测验' : '待确认题目'),
-                        h('div', { 'data-cx-hint': '' }, (q.question || '未读到题干').slice(0, 180)),
+                        /* ★ 2026-12-19：章节测验的 DOM 文本是 font-cxsecret 密文，只有截图是明文
+                           （也正是 AI 看到的画面）。有 shot 就显示题面截图；旧记录没有 shot 才退回文本。 */
+                        q.shot
+                          ? h('img', {
+                              'data-cx-qshot': '',
+                              src: API + '/questions/' + encodeURIComponent(q.id) + '/shot',
+                              alt: '题面截图（明文）',
+                              style: { maxWidth: '100%', maxHeight: 260, display: 'block', borderRadius: 6, border: '1px solid var(--dsw-alias-border-secondary,#e5e7eb)' },
+                            })
+                          : h('div', { 'data-cx-hint': '' }, (q.question || '未读到题干').slice(0, 180)),
+                        q.shot && q.question ? h('div', { 'data-cx-hint': '' }, '（DOM 文本为超星加密字体密文，样例：' + q.question.slice(0, 60) + '…）') : null,
                         q.chapterTitle ? h('div', { 'data-cx-hint': '' }, '来源：' + q.chapterTitle) : null),
                       h('button', {
                         'data-cx-btn': '',

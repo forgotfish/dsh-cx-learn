@@ -2513,6 +2513,25 @@ export function apply(ctx, config) {
             questions: questionQueue.map((q) => ({ ...q, draft: undefined })),
           })
         }
+        /* ★ 2026-12-19：待处理题目的题面截图（明文）。超星章节测验 DOM 是 font-cxsecret
+           密文，只有截图是明文（= AI 看到的画面）。引擎在 emit question_detected 时把
+           截图写进 <STATE>/question-shots/<id>.png，事件里带 shot 文件名；这里按 id 取图。 */
+        const shotMatch = path.match(/^\/questions\/([^/]+)\/shot$/)
+        if (shotMatch && req.method === 'GET') {
+          const id = decodeURIComponent(shotMatch[1])
+          if (!/^[A-Za-z0-9_-]+$/.test(id)) return sendJson(res, 400, { ok: false, error: '题目 id 不合法' })
+          try {
+            const buf = readFileSync(join(STATE, 'question-shots', id + '.png'))
+            res.writeHead(200, {
+              'content-type': 'image/png',
+              'content-length': String(buf.length),
+              'cache-control': 'no-store',
+            })
+            return res.end(buf)
+          } catch {
+            return sendJson(res, 404, { ok: false, error: '没有这条题目的截图（旧记录）' })
+          }
+        }
         const draftMatch = path.match(/^\/questions\/([^/]+)\/draft$/)
         if (draftMatch && req.method === 'POST') {
           readQuestionEvents()

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.1] — 2026-12-19（D-133：待处理题目展示题面截图（明文），不再只有密文）
+
+「待处理题目」面板此前直接显示 `question_detected` 事件里的 DOM 文本；超星章节测验的
+题面是 `font-cxsecret` 加密字体渲染的，**DOM 文本是密文，只有截图才是明文**——
+面板显示的「中惻特色…」就是这样来的，使用者没法核对。
+
+### 改法
+
+- `engine/src/learn/machine.js`：`emitDetectedQuestions` 接受 `meta.shots`（每块题面截图，
+  base64 PNG）；保存到 `<STATE>/question-shots/<事件id>.png`，事件里写 `shot` 文件名
+  （事件 id 与 `questionEventId(kind, question, options)` 同源，面板按 id 取图）。
+- `handleQuiz` 跳过/人工分支：发事件前逐题块 `captureQuizBlock` 截图（失败的块留空，
+  不影响其余题）。
+- `index.js`：新增 `GET /api/cx-learn/questions/:id/shot` 返回该 PNG（id 白名单校验；
+  无图 404）。
+- `client.js`：面板里有 `shot` 的题目显示**题面截图（明文）**；旧记录没有 shot 才退回
+  文本，并注明「DOM 文本为超星加密字体密文」。
+- 测试：新增 `engine/d133-question-shot.test.cjs`（11 项）；CI 全量 **99** 个测试文件。
+
 ## [0.5.0] — 2026-12-18（D-132：补时长 / 补次数 —— 两个独立模式）
 
 新增「补时长」「补次数」两个独立模式，**不进 `run()`**（`chaoxing-autolearn.js` 早分发
